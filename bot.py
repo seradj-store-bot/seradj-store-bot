@@ -1481,6 +1481,7 @@ def init_db():
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('flexy_deduction_percent','0')")
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('flexy_channel_id','')")
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('flexy_sms_source_chat_id','')")
+        conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('ooredoo_sms_channel_id','')")
 
         # Safe migrations for group order claiming; preserves existing orders.
         for column, definition in (("claimed_by", "INTEGER DEFAULT 0"), ("claimed_name", "TEXT DEFAULT ''")):
@@ -7592,6 +7593,100 @@ async def flexy_admin_panel(message):
     await message.reply_text(body, reply_markup=keyboard)
 
 
+def ooredoo_parse_sms(text):
+    """Recognize Ooredoo SIM 2 recharge confirmations and return the amount."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    # Sender may be a short numeric ID (3-5 digits) or either known phone format.
+    # A transaction/operation ID is mandatory to avoid accepting promotional notices.
+    sender_match = re.search(
+        r"^\s*💬\s*(?:\d{3,5}|\+213656609796|0656609796)(?=\s|🕒|$)",
+        raw,
+        re.IGNORECASE,
+    )
+    if not sender_match:
+        return None
+    if not re.search(r"\bSIM\s*2\s*/\s*Ooredoo\b", raw[:500], re.IGNORECASE):
+        return None
+    transaction_match = re.search(
+        r"(?:Numero\s+de\s+l['’]operation|N(?:°|o|um[eé]ro)\s*(?:de\s*)?(?:transaction|op[eé]ration))\s*[:#-]?\s*[A-Z0-9-]{5,}",
+        raw,
+        re.IGNORECASE,
+    )
+    if not transaction_match:
+        return None
+    match = re.search(
+        r"Votre\s+rechargement\s+de\s*([0-9][0-9\s.,]*)\s*DA\s+"
+        r"a\s+ete\s+effectue\s+avec\s+succes",
+        raw,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    amount_text = re.sub(r"\s+", "", match.group(1)).replace(",", ".")
+    try:
+        amount = Decimal(amount_text)
+        return amount if amount > 0 else None
+    except InvalidOperation:
+        return None
+
+
+async def forward_ooredoo_sms(update, context, raw_text):
+    """Forward a SIM 2 Ooredoo recharge notice to its own configured channel."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    amount = ooredoo_parse_sms(raw_text)
+    if amount is None:
+        return False
+
+    output_channel = get_setting("ooredoo_sms_channel_id", "").strip()
+    if not output_channel:
+        logger.error("Ooredoo SIM 2 SMS matched but output channel is not configured")
+        await send_system_log(
+            context.bot,
+            "⚠️ تم التعرف على تعبئة Ooredoo SIM 2 لكن قناة الإخراج غير معيّنة.\n"
+            f"المبلغ: {amount:g} DA\nالمصدر: {chat.id}",
+            "WARNING",
+        )
+        return True
+
+    # Prevent reposting the same source message if Telegram delivers an update twice.
+    with db() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS ooredoo_sms_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_chat_id INTEGER NOT NULL,
+            source_message_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(source_chat_id, source_message_id)
+        )""")
+        exists = conn.execute(
+            "SELECT id FROM ooredoo_sms_events WHERE source_chat_id=? AND source_message_id=?",
+            (int(chat.id), int(msg.message_id)),
+        ).fetchone()
+        if exists:
+            logger.info("Ooredoo SIM 2 duplicate ignored: chat=%s message=%s", chat.id, msg.message_id)
+            return True
+
+    # Keep the original SMS Bot text/header/time/operation number unchanged.
+    await context.bot.send_message(chat_id=int(output_channel), text=raw_text)
+
+    with db() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO ooredoo_sms_events(source_chat_id,source_message_id,amount,created_at) VALUES(?,?,?,?)",
+            (int(chat.id), int(msg.message_id), float(amount), now_text()),
+        )
+    logger.info("Ooredoo SIM 2 recharge forwarded: amount=%s channel=%s", amount, output_channel)
+    await send_system_log(
+        context.bot,
+        f"📥 تم تحويل تعبئة Ooredoo SIM 2 إلى القناة الثانية.\n"
+        f"المبلغ: {amount:g} DA\nرقم المنشور: {msg.message_id}",
+        "SUCCESS",
+    )
+    return True
+
+
 async def flexy_receive_sms(update, context):
     """Process SMS notices posted in the configured source channel/group."""
     msg = update.effective_message
@@ -7610,6 +7705,9 @@ async def flexy_receive_sms(update, context):
     if str(chat.id) != configured_source:
         logger.info("Flexy: ignored post from unconfigured chat_id=%s (configured=%s)", chat.id, configured_source)
         return False
+
+    if await forward_ooredoo_sms(update, context, raw_text):
+        return True
 
     amount = flexy_parse_sms(raw_text)
     if amount is None:
@@ -7697,6 +7795,18 @@ async def set_flexy_source_command(update, context):
         await update.effective_message.reply_text("حوّل (Forward) رسالة SMS منشورة من قناة SMS إلى هنا، وسأحفظ معرّف القناة كمصدر للتعبئات. لا ترسل رسالة عادية.")
         return
     await update.effective_message.reply_text("استعمل الأمر في الخاص مع البوت ثم حوّل إليه رسالة من قناة SMS، أو استعمله داخل مجموعة SMS.")
+
+
+async def set_ooredoo_channel_command(update, context):
+    user = update.effective_user
+    if not user or not is_admin(user.id):
+        return
+    context.user_data["ooredoo_channel_setup"] = True
+    await update.effective_message.reply_text(
+        "حوّل (Forward) أي منشور من قناة Ooredoo الثانية إلى هنا.\n"
+        "سأحفظ معرّفها كقناة مستقلة لرسائل SIM 2. تأكد أن البوت مشرف فيها وله صلاحية النشر.\n"
+        "للإلغاء أرسل /cancel."
+    )
 
 
 async def set_log_channel_command(update, context):
@@ -7792,6 +7902,32 @@ async def text_handler(update, context):
                 await message.reply_text("❌ لم أتمكن من التحقق من القناة. تأكد أن البوت مشرف ويملك صلاحية نشر الرسائل، ثم أعد توجيه منشور منها.\n" + str(exc)[:300])
         else:
             await message.reply_text("❌ حوّل منشورًا مباشرة من قناة السجلات، وليس رابطًا أو نصًا منسوخًا. /cancel للإلغاء.")
+        return
+
+    # Configure the independent Ooredoo SIM 2 output channel.
+    if is_admin(user_id) and context.user_data.get("ooredoo_channel_setup"):
+        if text.lower() == "/cancel":
+            context.user_data.pop("ooredoo_channel_setup", None)
+            await message.reply_text("تم إلغاء تعيين قناة Ooredoo.")
+            return
+        origin = getattr(message, "forward_origin", None)
+        chat_obj = getattr(origin, "chat", None) if origin else getattr(message, "forward_from_chat", None)
+        if chat_obj and getattr(chat_obj, "type", None) == "channel":
+            try:
+                await context.bot.get_chat_member(chat_obj.id, context.bot.id)
+                set_setting("ooredoo_sms_channel_id", str(chat_obj.id))
+                context.user_data.pop("ooredoo_channel_setup", None)
+                await message.reply_text(
+                    f"✅ تم تعيين قناة Ooredoo SIM 2: {getattr(chat_obj, 'title', 'قناة خاصة')}\\n"
+                    "رسائل SIM 2 ستصل إليها وحدها، دون تغيير قناة Flexy."
+                )
+            except Exception as exc:
+                await message.reply_text(
+                    "❌ لم أتمكن من التحقق من القناة. أضف البوت مشرفًا فيها مع صلاحية النشر ثم أعد توجيه منشور منها.\\n"
+                    + str(exc)[:250]
+                )
+        else:
+            await message.reply_text("أرسل منشورًا مُعاد توجيهه مباشرة من القناة المطلوبة، وليس رابطًا أو نصًا منسوخًا.")
         return
 
     # Set a subscriber's public button label (name only; no emoji).
@@ -10132,6 +10268,7 @@ def main():
     app.add_handler(CommandHandler("traderhistory", trader_history_command))
     app.add_handler(CommandHandler("flexy", flexy_command))
     app.add_handler(CommandHandler("setflexysource", set_flexy_source_command))
+    app.add_handler(CommandHandler("setooredoochannel", set_ooredoo_channel_command))
     app.add_handler(CommandHandler("setlogchannel", set_log_channel_command))
     # Channel posts are separate Telegram updates; ordinary text handlers do not receive them.
     app.add_handler(MessageHandler(
