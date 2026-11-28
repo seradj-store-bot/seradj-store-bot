@@ -7633,57 +7633,121 @@ def ooredoo_parse_sms(text):
 
 
 async def forward_ooredoo_sms(update, context, raw_text):
-    """Forward a SIM 2 Ooredoo recharge notice to its own configured channel."""
+    """Create an interactive Flexy-wallet credit event for a valid Ooredoo SIM 2 SMS."""
     msg = update.effective_message
     chat = update.effective_chat
     amount = ooredoo_parse_sms(raw_text)
     if amount is None:
         return False
 
+    # Ooredoo uses its separately configured output channel, but the same
+    # subscriber-selection and wallet-credit workflow as ordinary Flexy SMS.
     output_channel = get_setting("ooredoo_sms_channel_id", "").strip()
     if not output_channel:
         logger.error("Ooredoo SIM 2 SMS matched but output channel is not configured")
         await send_system_log(
             context.bot,
-            "⚠️ تم التعرف على تعبئة Ooredoo SIM 2 لكن قناة الإخراج غير معيّنة.\n"
-            f"المبلغ: {amount:g} DA\nالمصدر: {chat.id}",
+            "⚠️ تم التعرف على تعبئة Ooredoo SIM 2 لكن قناة الإخراج غير معيّنة.\\n"
+            f"المبلغ: {amount:g} DA\\nالمصدر: {chat.id}",
             "WARNING",
         )
         return True
 
-    # Prevent reposting the same source message if Telegram delivers an update twice.
-    with db() as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS ooredoo_sms_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_chat_id INTEGER NOT NULL,
-            source_message_id INTEGER NOT NULL,
-            amount REAL NOT NULL,
-            created_at TEXT NOT NULL,
-            UNIQUE(source_chat_id, source_message_id)
-        )""")
-        exists = conn.execute(
-            "SELECT id FROM ooredoo_sms_events WHERE source_chat_id=? AND source_message_id=?",
-            (int(chat.id), int(msg.message_id)),
-        ).fetchone()
-        if exists:
-            logger.info("Ooredoo SIM 2 duplicate ignored: chat=%s message=%s", chat.id, msg.message_id)
-            return True
-
-    # Keep the original SMS Bot text/header/time/operation number unchanged.
-    await context.bot.send_message(chat_id=int(output_channel), text=raw_text)
-
-    with db() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO ooredoo_sms_events(source_chat_id,source_message_id,amount,created_at) VALUES(?,?,?,?)",
-            (int(chat.id), int(msg.message_id), float(amount), now_text()),
-        )
-    logger.info("Ooredoo SIM 2 recharge forwarded: amount=%s channel=%s", amount, output_channel)
-    await send_system_log(
-        context.bot,
-        f"📥 تم تحويل تعبئة Ooredoo SIM 2 إلى القناة الثانية.\n"
-        f"المبلغ: {amount:g} DA\nرقم المنشور: {msg.message_id}",
-        "SUCCESS",
+    sender_match = re.search(
+        r"^\\s*💬\\s*(\\d{3,5}|\\+213656609796|0656609796)",
+        raw_text,
+        re.IGNORECASE,
     )
+    sender = sender_match.group(1) if sender_match else "Ooredoo"
+
+    # Match the timestamp displayed by SMS Bot; if unavailable, use receipt time.
+    received_at = datetime.now(STORE_TZ)
+    sms_time_match = re.search(r"🕒\\s*(\\d{1,2}):(\\d{2})", raw_text)
+    if sms_time_match:
+        sms_hour, sms_minute = map(int, sms_time_match.groups())
+        if 0 <= sms_hour <= 23 and 0 <= sms_minute <= 59:
+            event_at = received_at.replace(
+                hour=sms_hour, minute=sms_minute, second=0, microsecond=0
+            )
+        else:
+            event_at = received_at
+    else:
+        event_at = received_at
+    created = event_at.strftime("%Y-%m-%d %H:%M:%S")
+
+    try:
+        with db() as conn:
+            existing_event = conn.execute(
+                "SELECT id,status,gross_amount FROM flexy_sms_events "
+                "WHERE source_chat_id=? AND source_message_id=?",
+                (chat.id, msg.message_id),
+            ).fetchone()
+
+            if existing_event and existing_event["status"] != "pending":
+                logger.info(
+                    "Ooredoo SIM 2 duplicate ignored chat_id=%s message_id=%s event_id=%s status=%s",
+                    chat.id, msg.message_id, existing_event["id"], existing_event["status"]
+                )
+                return True
+
+            if existing_event:
+                event_id = existing_event["id"]
+                amount = Decimal(str(existing_event["gross_amount"]))
+            else:
+                cur = conn.execute(
+                    """INSERT INTO flexy_sms_events
+                    (source_chat_id,source_message_id,sender,gross_amount,message_text,created_at)
+                    VALUES(?,?,?,?,?,?)""",
+                    (chat.id, msg.message_id, sender, float(amount), raw_text, created),
+                )
+                event_id = cur.lastrowid
+
+            subscribers = conn.execute(
+                "SELECT slot,display_name FROM flexy_subscribers "
+                "WHERE active=1 AND user_id IS NOT NULL ORDER BY slot"
+            ).fetchall()
+
+        buttons = []
+        for row in subscribers:
+            slot = row["slot"]
+            display_name = (row["display_name"] or "").strip() or f"المشترك {slot}"
+            buttons.append([
+                InlineKeyboardButton(
+                    display_name, callback_data=f"flexy_credit:{event_id}:{slot}"
+                )
+            ])
+        if not buttons:
+            buttons = [[InlineKeyboardButton("لا يوجد مشترك نشط", callback_data="flexy_noop")]]
+
+        await context.bot.send_message(
+            chat_id=int(output_channel),
+            text=(
+                f"📥 تعبئة فليكسي جديدة\\n\\n"
+                f"💰 المبلغ: {amount:g} DA\\n"
+                f"🕒 التاريخ والوقت: {created}\\n\\n"
+                "اختر المشترك لإضافة الرصيد إليه:"
+            ),
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
+        logger.info(
+            "Ooredoo SIM 2 interactive credit published event_id=%s amount=%s channel_id=%s",
+            event_id, amount, output_channel
+        )
+        await send_system_log(
+            context.bot,
+            f"📥 تم نشر تعبئة Ooredoo SIM 2 لاختيار المشترك.\\n"
+            f"المبلغ: {amount:g} DA\\nرقم المنشور: {msg.message_id}\\n"
+            f"معرّف العملية: {event_id}",
+            "SUCCESS",
+        )
+    except Exception as exc:
+        logger.exception("Ooredoo SIM 2 processing/publishing failed")
+        await send_system_log(
+            context.bot,
+            f"❌ فشل معالجة/نشر تعبئة Ooredoo SIM 2.\\n"
+            f"رقم المنشور: {msg.message_id}\\nالخطأ: {str(exc)[:900]}",
+            "ERROR",
+        )
     return True
 
 
