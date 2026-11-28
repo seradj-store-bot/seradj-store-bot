@@ -7647,8 +7647,8 @@ async def forward_ooredoo_sms(update, context, raw_text):
         logger.error("Ooredoo SIM 2 SMS matched but output channel is not configured")
         await send_system_log(
             context.bot,
-            "⚠️ تم التعرف على تعبئة Ooredoo SIM 2 لكن قناة الإخراج غير معيّنة.\\n"
-            f"المبلغ: {amount:g} DA\\nالمصدر: {chat.id}",
+            "⚠️ تم التعرف على تعبئة Ooredoo SIM 2 لكن قناة الإخراج غير معيّنة.\n"
+            f"المبلغ: {amount:g} DA\nالمصدر: {chat.id}",
             "WARNING",
         )
         return True
@@ -7722,9 +7722,9 @@ async def forward_ooredoo_sms(update, context, raw_text):
         await context.bot.send_message(
             chat_id=int(output_channel),
             text=(
-                f"📥 تعبئة فليكسي جديدة\\n\\n"
-                f"💰 المبلغ: {amount:g} DA\\n"
-                f"🕒 التاريخ والوقت: {created}\\n\\n"
+                f"📥 تعبئة فليكسي جديدة\n\n"
+                f"💰 المبلغ: {amount:g} DA\n"
+                f"🕒 التاريخ والوقت: {created}\n\n"
                 "اختر المشترك لإضافة الرصيد إليه:"
             ),
             reply_markup=InlineKeyboardMarkup(buttons),
@@ -7735,8 +7735,8 @@ async def forward_ooredoo_sms(update, context, raw_text):
         )
         await send_system_log(
             context.bot,
-            f"📥 تم نشر تعبئة Ooredoo SIM 2 لاختيار المشترك.\\n"
-            f"المبلغ: {amount:g} DA\\nرقم المنشور: {msg.message_id}\\n"
+            f"📥 تم نشر تعبئة Ooredoo SIM 2 لاختيار المشترك.\n"
+            f"المبلغ: {amount:g} DA\nرقم المنشور: {msg.message_id}\n"
             f"معرّف العملية: {event_id}",
             "SUCCESS",
         )
@@ -7744,8 +7744,8 @@ async def forward_ooredoo_sms(update, context, raw_text):
         logger.exception("Ooredoo SIM 2 processing/publishing failed")
         await send_system_log(
             context.bot,
-            f"❌ فشل معالجة/نشر تعبئة Ooredoo SIM 2.\\n"
-            f"رقم المنشور: {msg.message_id}\\nالخطأ: {str(exc)[:900]}",
+            f"❌ فشل معالجة/نشر تعبئة Ooredoo SIM 2.\n"
+            f"رقم المنشور: {msg.message_id}\nالخطأ: {str(exc)[:900]}",
             "ERROR",
         )
     return True
