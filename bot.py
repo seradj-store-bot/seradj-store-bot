@@ -63,6 +63,12 @@ logger = logging.getLogger(__name__)
 SIM_USER_CLIENT = None
 SIM_USER_EVENTS = None
 SIM_USER_HANDLER = None
+SIM_USER_WAIT_TASK = None
+# Long-running application loops are deliberately managed outside
+# Application.create_task(): PTB waits for its own tasks during stop(), which
+# would otherwise wait forever on these loops. We cancel and await these tasks
+# in the post_stop lifecycle hook before the event loop is closed.
+SIM_LIFECYCLE_TASKS = set()
 
 async def send_system_log(bot, message, level="INFO"):
     """Send a concise operational log to the admin-configured private log channel."""
@@ -374,35 +380,169 @@ async def attach_sim_user_group(application, group_id):
         return False
 
 
+def _track_sim_lifecycle_task(coro, name):
+    """Create and track a cancellable long-running task for bot lifecycle."""
+    task = asyncio.create_task(coro, name=name)
+    SIM_LIFECYCLE_TASKS.add(task)
+
+    def _done(completed):
+        SIM_LIFECYCLE_TASKS.discard(completed)
+        if completed.cancelled():
+            return
+        try:
+            error = completed.exception()
+        except asyncio.CancelledError:
+            return
+        if error:
+            logger.error("Background task %s failed", name,
+                         exc_info=(type(error), error, error.__traceback__))
+
+    task.add_done_callback(_done)
+    return task
+
+
 async def start_sim_user_client(application):
-    """Connect Telethon using a pre-authorized StringSession from hosting secrets."""
-    global SIM_USER_CLIENT, SIM_USER_EVENTS
+    """Connect Telethon and start its disconnect waiter under our supervisor."""
+    global SIM_USER_CLIENT, SIM_USER_EVENTS, SIM_USER_WAIT_TASK
+    if SIM_USER_CLIENT is not None and SIM_USER_CLIENT.is_connected():
+        return True
+
     api_id = (os.getenv("TELETHON_API_ID") or "").strip()
     api_hash = (os.getenv("TELETHON_API_HASH") or "").strip()
     session = (os.getenv("TELETHON_SESSION") or "").strip()
     if not (api_id and api_hash and session):
         logger.warning("SIM monitoring user session not configured; set TELETHON_API_ID, TELETHON_API_HASH and TELETHON_SESSION")
         return False
+
+    client = None
     try:
-        from telethon import TelegramClient, events
+        from telethon import TelegramClient
         from telethon.sessions import StringSession
-        SIM_USER_CLIENT = TelegramClient(StringSession(session), int(api_id), api_hash)
-        await SIM_USER_CLIENT.connect()
-        if not await SIM_USER_CLIENT.is_user_authorized():
+
+        client = TelegramClient(StringSession(session), int(api_id), api_hash)
+        SIM_USER_CLIENT = client
+        await client.connect()
+        if not await client.is_user_authorized():
             logger.error("Telethon session is not authorized; regenerate TELETHON_SESSION")
-            await SIM_USER_CLIENT.disconnect()
+            await client.disconnect()
             SIM_USER_CLIENT = None
             return False
+
         group_id = get_setting("sim_balance_group_id", "").strip()
         if group_id:
             await attach_sim_user_group(application, group_id)
-        application.create_task(SIM_USER_CLIENT.run_until_disconnected(), name="sim-balance-telethon")
+
+        # Keep a reference to the waiter. It is completed by disconnect(),
+        # and is always awaited/cancelled during shutdown or reconnection.
+        SIM_USER_WAIT_TASK = asyncio.create_task(
+            client.run_until_disconnected(), name="sim-balance-telethon-disconnected-waiter"
+        )
         logger.info("SIM monitoring Telegram user session connected")
         return True
     except Exception:
-        SIM_USER_CLIENT = None
         logger.exception("Could not start Telethon user session for SIM monitoring")
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                logger.exception("Error disconnecting failed Telethon client")
+        SIM_USER_CLIENT = None
+        SIM_USER_EVENTS = None
+        SIM_USER_HANDLER = None
+        SIM_USER_WAIT_TASK = None
         return False
+
+
+async def _stop_sim_user_client():
+    """Disconnect Telethon and settle its run_until_disconnected task."""
+    global SIM_USER_CLIENT, SIM_USER_EVENTS, SIM_USER_HANDLER, SIM_USER_WAIT_TASK
+    client = SIM_USER_CLIENT
+    waiter = SIM_USER_WAIT_TASK
+
+    if client is not None:
+        try:
+            if client.is_connected():
+                await client.disconnect()
+        except Exception:
+            logger.exception("Error disconnecting Telethon user session")
+
+    if waiter is not None:
+        try:
+            if not waiter.done():
+                await asyncio.wait_for(asyncio.shield(waiter), timeout=5.0)
+            elif not waiter.cancelled():
+                # Retrieve any exception to avoid an unobserved-task warning.
+                waiter.result()
+        except asyncio.CancelledError:
+            if not waiter.done():
+                waiter.cancel()
+            raise
+        except asyncio.TimeoutError:
+            logger.warning("Telethon disconnect waiter did not finish; cancelling it")
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+        except Exception:
+            logger.debug("Telethon disconnect waiter ended", exc_info=True)
+
+    SIM_USER_CLIENT = None
+    SIM_USER_EVENTS = None
+    SIM_USER_HANDLER = None
+    SIM_USER_WAIT_TASK = None
+
+
+async def sim_user_supervisor_loop(application):
+    """Reconnect the user session if Telegram disconnects or startup fails."""
+    while True:
+        try:
+            if SIM_USER_CLIENT is None or not SIM_USER_CLIENT.is_connected():
+                connected = await start_sim_user_client(application)
+                if not connected:
+                    await asyncio.sleep(30)
+                    continue
+
+            waiter = SIM_USER_WAIT_TASK
+            if waiter is None:
+                await asyncio.sleep(5)
+                continue
+
+            # This await sleeps until Telethon is disconnected. If the waiter
+            # raises, the supervisor logs it and attempts a clean reconnect.
+            try:
+                await waiter
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Telethon disconnected with an error")
+
+            logger.warning("Telethon user session disconnected; reconnecting")
+            await _stop_sim_user_client()
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Telethon supervisor iteration failed")
+            try:
+                await _stop_sim_user_client()
+            except asyncio.CancelledError:
+                raise
+            await asyncio.sleep(30)
+
+
+async def post_stop(application):
+    """Cancel application-owned loops and cleanly stop Telethon before loop close."""
+    tasks = list(SIM_LIFECYCLE_TASKS)
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    SIM_LIFECYCLE_TASKS.clear()
+    await _stop_sim_user_client()
+
+
+async def post_shutdown(application):
+    """Final idempotent cleanup in case shutdown is invoked independently."""
+    await _stop_sim_user_client()
 
 
 async def sim_balance_start_cycle(application, group_id):
@@ -463,6 +603,11 @@ async def sim_balance_hourly_loop(application):
             raise
         except Exception:
             logger.exception("Hourly SIM balance request failed")
+            # If Telethon is temporarily offline, retry soon after its
+            # supervisor has had a chance to reconnect instead of waiting a full
+            # hour after a failed request.
+            if get_setting("sim_balance_enabled", "0") == "1":
+                set_setting("sim_balance_next_run", (datetime.now(STORE_TZ) + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S"))
         await asyncio.sleep(10)
 
 
@@ -507,11 +652,14 @@ async def balance_off_command(update, context):
 
 
 async def post_init(application):
+    # Start Telethon once, then let the supervisor reconnect if its session
+    # drops. All persistent loops are explicitly cancelled in post_stop.
     await start_sim_user_client(application)
-    application.create_task(sim_balance_hourly_loop(application), name="sim-balance-hourly-loop")
-    application.create_task(scheduled_broadcast_loop(application), name="scheduled-broadcast-loop")
-    application.create_task(store_schedule_loop(application), name="store-schedule-loop")
-    application.create_task(marketing_reminder_loop(application), name="marketing-reminder-loop")
+    _track_sim_lifecycle_task(sim_user_supervisor_loop(application), "sim-user-supervisor")
+    _track_sim_lifecycle_task(sim_balance_hourly_loop(application), "sim-balance-hourly-loop")
+    _track_sim_lifecycle_task(scheduled_broadcast_loop(application), "scheduled-broadcast-loop")
+    _track_sim_lifecycle_task(store_schedule_loop(application), "store-schedule-loop")
+    _track_sim_lifecycle_task(marketing_reminder_loop(application), "marketing-reminder-loop")
     await send_system_log(application.bot, "🟢 تم تشغيل البوت بنجاح.", "START")
 
 CANCEL_WORDS = {
@@ -10719,6 +10867,8 @@ def main():
         .request(telegram_request)
         .get_updates_request(telegram_updates_request)
         .post_init(post_init)
+        .post_stop(post_stop)
+        .post_shutdown(post_shutdown)
         .build()
     )
 
