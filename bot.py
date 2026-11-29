@@ -1397,16 +1397,6 @@ def init_db():
             net_amount REAL DEFAULT 0,
             UNIQUE(source_chat_id, source_message_id)
         );
-        CREATE TABLE IF NOT EXISTS flexy_subscriber_methods (
-            slot INTEGER NOT NULL,
-            method_key TEXT NOT NULL,
-            label TEXT NOT NULL DEFAULT '',
-            active INTEGER NOT NULL DEFAULT 1,
-            deduction_percent REAL NOT NULL DEFAULT 0,
-            updated_at TEXT DEFAULT '',
-            PRIMARY KEY(slot, method_key),
-            FOREIGN KEY(slot) REFERENCES flexy_subscribers(slot)
-        );
         CREATE TABLE IF NOT EXISTS flexy_transactions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             slot INTEGER NOT NULL,
@@ -1420,6 +1410,15 @@ def init_db():
             sms_event_id INTEGER DEFAULT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS ooredoo_subscriber_methods (
+            slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 10),
+            method_no INTEGER NOT NULL CHECK(method_no IN (1,2)),
+            name TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 0,
+            deduction_percent REAL NOT NULL DEFAULT 0,
+            updated_at TEXT DEFAULT '',
+            PRIMARY KEY(slot, method_no)
+        );
         """)
         # Add optional display labels without changing existing subscriber IDs or balances.
         flexy_sub_columns = {row[1] for row in conn.execute("PRAGMA table_info(flexy_subscribers)").fetchall()}
@@ -1431,8 +1430,6 @@ def init_db():
         # Migrate Flexy SMS event tables created by earlier bot versions.
         # CREATE TABLE IF NOT EXISTS does not add columns to an existing SQLite table.
         flexy_event_columns = {row[1] for row in conn.execute("PRAGMA table_info(flexy_sms_events)").fetchall()}
-        if "method_key" not in flexy_event_columns:
-            conn.execute("ALTER TABLE flexy_sms_events ADD COLUMN method_key TEXT NOT NULL DEFAULT 'flexy'")
         flexy_event_migrations = {
             "source_chat_id": "INTEGER NOT NULL DEFAULT 0",
             "source_message_id": "INTEGER NOT NULL DEFAULT 0",
@@ -4460,6 +4457,52 @@ async def callback_handler(update, context):
         if handled:
             return
 
+    # Per-subscriber Ooredoo calculation buttons (independent from Flexy).
+    if data.startswith("oorm:"):
+        if not is_admin(user_id):
+            await query.answer("هذا القسم خاص بالإدارة.", show_alert=True); return
+        try:
+            slot = int(data.split(":", 1)[1])
+            if not 1 <= slot <= 10: raise ValueError
+        except Exception:
+            await query.answer("رقم المشترك غير صالح.", show_alert=True); return
+        with db() as conn:
+            for no, default_name in ((1, "Ooredoo 1"), (2, "Ooredoo 2")):
+                conn.execute("INSERT OR IGNORE INTO ooredoo_subscriber_methods(slot,method_no,name,enabled,deduction_percent,updated_at) VALUES(?,?,?,0,0,?)", (slot,no,default_name,now_text()))
+            rows = conn.execute("SELECT * FROM ooredoo_subscriber_methods WHERE slot=? ORDER BY method_no", (slot,)).fetchall()
+        lines = [f"⚙️ إعدادات زري Ooredoo للمشترك {slot}"]
+        buttons = []
+        for r in rows:
+            status = "🟢 مفعّل" if r['enabled'] else "🔴 متوقف"
+            lines.append(f"\n{r['method_no']}. {r['name']} | {status} | الاقتطاع: {r['deduction_percent']:g}%")
+            no = r['method_no']
+            buttons.append([InlineKeyboardButton(f"{'🔴 إيقاف' if r['enabled'] else '🟢 تفعيل'} {no}", callback_data=f"oortoggle:{slot}:{no}"), InlineKeyboardButton(f"✏️ الاسم {no}", callback_data=f"oorname:{slot}:{no}"), InlineKeyboardButton(f"📉 النسبة {no}", callback_data=f"oorpct:{slot}:{no}")])
+        buttons.append([InlineKeyboardButton("🔙 إدارة المشتركين", callback_data="flexy_subscribers")])
+        await query.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons)); await query.answer(); return
+    if data.startswith(("oortoggle:", "oorname:", "oorpct:")):
+        if not is_admin(user_id):
+            await query.answer("هذا القسم خاص بالإدارة.", show_alert=True); return
+        try:
+            action, slot_text, no_text = data.split(":", 2); slot=int(slot_text); no=int(no_text)
+            if not 1 <= slot <= 10 or no not in (1,2): raise ValueError
+        except Exception:
+            await query.answer("بيانات غير صالحة.", show_alert=True); return
+        with db() as conn:
+            defaults = {1:"Ooredoo 1", 2:"Ooredoo 2"}
+            conn.execute("INSERT OR IGNORE INTO ooredoo_subscriber_methods(slot,method_no,name,enabled,deduction_percent,updated_at) VALUES(?,?,?,0,0,?)", (slot,no,defaults[no],now_text()))
+            if action == "oortoggle":
+                conn.execute("UPDATE ooredoo_subscriber_methods SET enabled=CASE WHEN enabled=1 THEN 0 ELSE 1 END,updated_at=? WHERE slot=? AND method_no=?", (now_text(),slot,no))
+        if action == "oorname":
+            context.user_data["ooredoo_method_edit"] = (slot,no,"name")
+            await query.message.reply_text(f"أرسل الاسم الجديد لزر Ooredoo {no} للمشترك {slot}.\nللإلغاء /cancel")
+        elif action == "oorpct":
+            context.user_data["ooredoo_method_edit"] = (slot,no,"percent")
+            await query.message.reply_text(f"أرسل نسبة الاقتطاع لزر Ooredoo {no} للمشترك {slot} من 0 إلى 100.\nللإلغاء /cancel")
+        else:
+            await query.answer("تم تحديث حالة الزر.")
+            await query.message.reply_text("تم تحديث الزر. افتح إعدادات زري Ooredoo للمشترك لعرض الحالة الجديدة.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ إعدادات Ooredoo", callback_data=f"oorm:{slot}")]]))
+        return
+
     # Flexy wallet administration and SMS credit allocation.
     if data == "flexy_noop":
         await query.answer("لا يوجد مشترك نشط.", show_alert=True); return
@@ -4477,50 +4520,9 @@ async def callback_handler(update, context):
         with db() as conn:
             rows = conn.execute("SELECT slot,user_id,active,balance FROM flexy_subscribers ORDER BY slot").fetchall()
         lines = [f"{r['slot']} — {'🟢 نشط' if r['active'] else '🔴 متوقف'} — ID: {r['user_id'] or 'غير معيّن'} — الرصيد: {r['balance']:g} DA" for r in rows]
-        buttons = []
-        for i in range(1, 11):
-            buttons.append([InlineKeyboardButton(f"تعيين/تغيير {i}", callback_data=f"flexy_assign:{i}"), InlineKeyboardButton("✏️ الاسم", callback_data=f"flexy_label:{i}"), InlineKeyboardButton("✏️ الرصيد", callback_data=f"flexy_setbal:{i}"), InlineKeyboardButton("تفعيل/إيقاف", callback_data=f"flexy_toggle:{i}")])
-            buttons.append([InlineKeyboardButton(f"⚙️ أزرار التعبئة للمشترك {i}", callback_data=f"flexy_methods:{i}")])
+        buttons = [[InlineKeyboardButton(f"تعيين/تغيير {i}", callback_data=f"flexy_assign:{i}"), InlineKeyboardButton("✏️ الاسم", callback_data=f"flexy_label:{i}"), InlineKeyboardButton("✏️ الرصيد", callback_data=f"flexy_setbal:{i}"), InlineKeyboardButton("تفعيل/إيقاف", callback_data=f"flexy_toggle:{i}"), InlineKeyboardButton("⚙️ زرا Ooredoo", callback_data=f"oorm:{i}")] for i in range(1,11)]
         buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data="flexy_back")])
         await query.message.reply_text("👥 مشتركو الفليكسي\n\n" + ("\n".join(lines) if lines else "لا يوجد مشتركين بعد."), reply_markup=InlineKeyboardMarkup(buttons)); return
-    if data.startswith("flexy_methods:"):
-        try:
-            slot = int(data.split(":", 1)[1])
-            if not 1 <= slot <= 10: raise ValueError
-        except Exception:
-            await query.answer("رقم المشترك غير صالح.", show_alert=True); return
-        with db() as conn:
-            configs = {k: get_method_config(conn, slot, k) for k in ("flexy", "ooredoo")}
-        lines = [f"إعدادات أزرار المشترك {slot}:"]
-        rows = []
-        for key, title in (("flexy", "Flexy"), ("ooredoo", "Ooredoo")):
-            c = configs[key]
-            lines.append(f"\n{title}: {'🟢 مفعّل' if c['active'] else '🔴 متوقف'} | الاسم: {c['label']} | الاقتطاع: {c['deduction_percent']:g}%")
-            rows.append([InlineKeyboardButton(f"{'🟢' if c['active'] else '🔴'} تفعيل/إيقاف {title}", callback_data=f"flexy_method_toggle:{slot}:{key}")])
-            rows.append([InlineKeyboardButton(f"✏️ اسم {title}", callback_data=f"flexy_method_name:{slot}:{key}"), InlineKeyboardButton(f"📉 نسبة {title}", callback_data=f"flexy_method_pct:{slot}:{key}")])
-        rows.append([InlineKeyboardButton("🔙 إدارة المشتركين", callback_data="flexy_subscribers")])
-        await query.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(rows)); await query.answer(); return
-    if data.startswith("flexy_method_toggle:"):
-        try:
-            _, slot_text, key = data.split(":")
-            slot = int(slot_text)
-            if key not in ("flexy", "ooredoo") or not 1 <= slot <= 10: raise ValueError
-        except Exception:
-            await query.answer("بيانات غير صالحة.", show_alert=True); return
-        with db() as conn:
-            c = get_method_config(conn, slot, key)
-            conn.execute("UPDATE flexy_subscriber_methods SET active=?,updated_at=? WHERE slot=? AND method_key=?", (0 if c['active'] else 1, now_text(), slot, key))
-        await query.answer("تم تحديث حالة الزر."); await query.message.reply_text("✅ تم تحديث حالة الزر. افتح إعدادات المشترك لمراجعة التغيير."); return
-    if data.startswith(("flexy_method_name:", "flexy_method_pct:")):
-        try:
-            action, slot_text, key = data.split(":")
-            slot = int(slot_text)
-            if key not in ("flexy", "ooredoo") or not 1 <= slot <= 10: raise ValueError
-        except Exception:
-            await query.answer("بيانات غير صالحة.", show_alert=True); return
-        context.user_data["flexy_method_edit"] = {"slot": slot, "key": key, "field": "name" if action == "flexy_method_name" else "percent"}
-        await query.message.reply_text(("أرسل الاسم الجديد للزر (حتى 30 حرفًا)." if action == "flexy_method_name" else "أرسل نسبة الاقتطاع من 0 إلى 100." ) + "\nللإلغاء أرسل /cancel.")
-        await query.answer(); return
     if data.startswith("flexy_label:"):
         try:
             slot = int(data.split(":", 1)[1])
@@ -4569,12 +4571,34 @@ async def callback_handler(update, context):
         await query.message.reply_text("\n".join(lines) if lines else "لا توجد بيانات."); return
     if data == "flexy_back":
         await flexy_admin_panel(query.message); return
-    if data.startswith("flexy_credit:"):
+    if data.startswith("ooredoo_credit:"):
         try:
-            parts = data.split(":")
-            event_id, slot = int(parts[1]), int(parts[2])
-            method_key = parts[3] if len(parts) > 3 else "flexy"
-            if method_key not in ("flexy", "ooredoo"): raise ValueError
+            _, event_text, slot_text, method_text = data.split(":", 3)
+            event_id, slot, method_no = int(event_text), int(slot_text), int(method_text)
+            if method_no not in (1,2): raise ValueError
+        except Exception:
+            await query.answer("طلب غير صالح.", show_alert=True); return
+        with db() as conn:
+            event = conn.execute("SELECT * FROM flexy_sms_events WHERE id=?", (event_id,)).fetchone()
+            sub = conn.execute("SELECT * FROM flexy_subscribers WHERE slot=? AND active=1 AND user_id IS NOT NULL", (slot,)).fetchone()
+            method = conn.execute("SELECT * FROM ooredoo_subscriber_methods WHERE slot=? AND method_no=? AND enabled=1", (slot,method_no)).fetchone()
+            if not event or event['status'] != 'pending' or not sub or not method:
+                await query.answer("تمت معالجة التعبئة أو الزر/المشترك غير مفعّل.", show_alert=True); return
+            if not is_admin(user_id) and int(sub['user_id']) != int(user_id):
+                await query.answer("هذا الزر مخصص للمشترك صاحب هذا الرقم.", show_alert=True); return
+            pct = Decimal(str(method['deduction_percent']))
+            net = (Decimal(str(event['gross_amount'])) * (Decimal('100')-pct) / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            before = Decimal(str(sub['balance'])); after = before + net
+            method_name = method['name'] or f"Ooredoo {method_no}"
+            conn.execute("UPDATE flexy_subscribers SET balance=?,updated_at=? WHERE slot=?", (float(after),now_text(),slot))
+            conn.execute("INSERT INTO flexy_transactions(slot,user_id,kind,amount,balance_before,balance_after,note,sms_event_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)", (slot,sub['user_id'],f"تعبئة Ooredoo - {method_name}",float(net),float(before),float(after),f"المبلغ الأصلي {event['gross_amount']:g} DA | اقتطاع {pct}% | الزر {method_no}",event_id,now_text()))
+            conn.execute("UPDATE flexy_sms_events SET status='credited',credited_slot=?,net_amount=? WHERE id=? AND status='pending'", (slot,float(net),event_id))
+        await query.answer("تمت إضافة الرصيد.")
+        await edit_query_message(query, f"✅ تمت إضافة التعبئة إلى محفظة المشترك {slot}\n\n🏷️ طريقة الحساب: {method_name}\n💰 المبلغ الأصلي: {event['gross_amount']:g} DA\n📉 نسبة الاقتطاع: {pct}%\n➕ المضاف للمحفظة: {net:g} DA\n💳 الرصيد الجديد: {after:g} DA")
+        return
+
+    if data.startswith("flexy_credit:"):
+        try: _, event_id, slot_text=data.split(":",2); event_id=int(event_id); slot=int(slot_text)
         except Exception: await query.answer("طلب غير صالح.",show_alert=True); return
         with db() as conn:
             event=conn.execute("SELECT * FROM flexy_sms_events WHERE id=?",(event_id,)).fetchone()
@@ -4583,25 +4607,17 @@ async def callback_handler(update, context):
                 await query.answer("تمت معالجة التعبئة أو المشترك غير نشط.",show_alert=True); return
             if not is_admin(user_id) and int(sub["user_id"]) != int(user_id):
                 await query.answer("هذا الزر مخصص للمشترك صاحب هذا الرقم.", show_alert=True); return
-            event_method = event["method_key"] if "method_key" in event.keys() else "flexy"
-            if method_key != event_method:
-                await query.answer("هذا الزر لا يخص نوع هذه التعبئة.", show_alert=True); return
-            method_cfg = get_method_config(conn, slot, method_key)
-            if not method_cfg["active"]:
-                await query.answer("زر التعبئة هذا متوقف لهذا المشترك.", show_alert=True); return
-            pct=Decimal(str(method_cfg["deduction_percent"] or 0))
-            method_label = method_cfg["label"] or method_key.title()
+            pct=Decimal(get_setting("flexy_deduction_percent","0"))
             net=(Decimal(str(event['gross_amount']))*(Decimal('100')-pct)/Decimal('100')).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
             before=Decimal(str(sub['balance'])); after=before+net
             conn.execute("UPDATE flexy_subscribers SET balance=?,updated_at=? WHERE slot=?",(float(after),now_text(),slot))
-            conn.execute("INSERT INTO flexy_transactions(slot,user_id,kind,amount,balance_before,balance_after,note,sms_event_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)",(slot,sub['user_id'],f'تعبئة {method_label}',float(net),float(before),float(after),f"المبلغ الأصلي {event['gross_amount']:g} DA | {method_label} | اقتطاع {pct}%",event_id,now_text()))
+            conn.execute("INSERT INTO flexy_transactions(slot,user_id,kind,amount,balance_before,balance_after,note,sms_event_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)",(slot,sub['user_id'],'تعبئة SMS',float(net),float(before),float(after),f"المبلغ الأصلي {event['gross_amount']:g} DA | اقتطاع {pct}%",event_id,now_text()))
             conn.execute("UPDATE flexy_sms_events SET status='credited',credited_slot=?,net_amount=? WHERE id=? AND status='pending'",(slot,float(net),event_id))
         await query.answer("تمت إضافة الرصيد.")
         # Do not send a private bot notification to the subscriber.
         # Publish the credited amount and resulting balance in the Flexy output channel post.
         await edit_query_message(query, 
             f"✅ تمت إضافة التعبئة إلى محفظة المشترك {slot}\n\n"
-            f"🔘 النوع: {method_label}\n"
             f"💰 المبلغ الأصلي: {event['gross_amount']:g} DA\n"
             f"📉 نسبة الاقتطاع: {pct}%\n"
             f"➕ المضاف للمحفظة: {net:g} DA\n"
@@ -7637,20 +7653,6 @@ def flexy_parse_sms(text):
         return None
 
 
-def ensure_subscriber_methods(conn, slot):
-    """Create the two independent credit buttons for a subscriber, preserving existing Flexy rate."""
-    flexy_pct = get_setting("flexy_deduction_percent", "0")
-    conn.execute("INSERT OR IGNORE INTO flexy_subscriber_methods(slot,method_key,label,active,deduction_percent,updated_at) VALUES(?,?,?,?,?,?)",
-                 (slot, "flexy", "Flexy", 1, float(Decimal(str(flexy_pct))), now_text()))
-    conn.execute("INSERT OR IGNORE INTO flexy_subscriber_methods(slot,method_key,label,active,deduction_percent,updated_at) VALUES(?,?,?,?,?,?)",
-                 (slot, "ooredoo", "Ooredoo", 0, 0, now_text()))
-
-
-def get_method_config(conn, slot, method_key):
-    ensure_subscriber_methods(conn, slot)
-    return conn.execute("SELECT * FROM flexy_subscriber_methods WHERE slot=? AND method_key=?", (slot, method_key)).fetchone()
-
-
 async def flexy_admin_panel(message):
     percent = get_setting("flexy_deduction_percent", "0")
     channel = get_setting("flexy_channel_id", "")
@@ -7658,12 +7660,12 @@ async def flexy_admin_panel(message):
         rows = conn.execute("SELECT slot,user_id,active,balance FROM flexy_subscribers ORDER BY slot").fetchall()
     active_count = sum(1 for r in rows if r["active"])
     body = ("💳 إدارة الفليكسي\n\n"
-            f"📉 النسبة الافتراضية للمشتركين الجدد: {percent}%\n"
+            f"📉 نسبة الاقتطاع الحالية: {percent}%\n"
             f"📢 قناة التعبئات: {channel or 'غير معيّنة'}\n"
             f"👥 المشتركين المعرّفين: {len(rows)} | النشطين: {active_count}\n\n"
             "اختر العملية:")
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📉 تعديل النسبة الافتراضية", callback_data="flexy_set_percent")],
+        [InlineKeyboardButton("📉 تعديل نسبة الاقتطاع", callback_data="flexy_set_percent")],
         [InlineKeyboardButton("📢 تعيين قناة التعبئات", callback_data="flexy_set_channel_help")],
         [InlineKeyboardButton("👥 إدارة المشتركين 1-10", callback_data="flexy_subscribers")],
         [InlineKeyboardButton("💰 الأرصدة والسجل", callback_data="flexy_balances")],
@@ -7775,27 +7777,28 @@ async def forward_ooredoo_sms(update, context, raw_text):
             else:
                 cur = conn.execute(
                     """INSERT INTO flexy_sms_events
-                    (source_chat_id,source_message_id,sender,gross_amount,message_text,created_at,method_key)
-                    VALUES(?,?,?,?,?,?,?)""",
-                    (chat.id, msg.message_id, sender, float(amount), raw_text, created, "ooredoo"),
+                    (source_chat_id,source_message_id,sender,gross_amount,message_text,created_at)
+                    VALUES(?,?,?,?,?,?)""",
+                    (chat.id, msg.message_id, sender, float(amount), raw_text, created),
                 )
                 event_id = cur.lastrowid
 
             subscribers = conn.execute(
-                "SELECT slot,display_name FROM flexy_subscribers "
-                "WHERE active=1 AND user_id IS NOT NULL ORDER BY slot"
+                "SELECT s.slot,s.display_name,m.method_no,m.name,m.deduction_percent "
+                "FROM flexy_subscribers s JOIN ooredoo_subscriber_methods m ON m.slot=s.slot "
+                "WHERE s.active=1 AND s.user_id IS NOT NULL AND m.enabled=1 "
+                "ORDER BY s.slot,m.method_no"
             ).fetchall()
-            enabled = []
-            for row in subscribers:
-                cfg = get_method_config(conn, row["slot"], "ooredoo")
-                if cfg["active"]:
-                    enabled.append((row, cfg))
 
         buttons = []
-        for row, cfg in enabled:
+        for row in subscribers:
             slot = row["slot"]
-            display_name = (row["display_name"] or "").strip() or f"المشترك {slot}"
-            buttons.append([InlineKeyboardButton(f"{display_name} — {cfg['label']}", callback_data=f"flexy_credit:{event_id}:{slot}:ooredoo")])
+            subscriber_name = (row["display_name"] or "").strip() or f"المشترك {slot}"
+            method_name = (row["name"] or f"Ooredoo {row['method_no']}").strip()
+            buttons.append([InlineKeyboardButton(
+                f"{subscriber_name} — {method_name} ({row['deduction_percent']:g}%)",
+                callback_data=f"ooredoo_credit:{event_id}:{slot}:{row['method_no']}"
+            )])
         if not buttons:
             buttons = [[InlineKeyboardButton("لا يوجد مشترك نشط", callback_data="flexy_noop")]]
 
@@ -7903,20 +7906,15 @@ async def flexy_receive_sms(update, context):
                     "WARNING")
             else:
                 cur = conn.execute("""INSERT INTO flexy_sms_events
-                    (source_chat_id,source_message_id,sender,gross_amount,message_text,created_at,method_key)
-                    VALUES(?,?,?,?,?,?,?)""", (chat.id, msg.message_id, "700", float(amount), raw_text, created, "flexy"))
+                    (source_chat_id,source_message_id,sender,gross_amount,message_text,created_at)
+                    VALUES(?,?,?,?,?,?)""", (chat.id, msg.message_id, "700", float(amount), raw_text, created))
                 event_id = cur.lastrowid
             subscribers = conn.execute("SELECT slot,display_name FROM flexy_subscribers WHERE active=1 AND user_id IS NOT NULL ORDER BY slot").fetchall()
-            enabled = []
-            for r in subscribers:
-                cfg = get_method_config(conn, r["slot"], "flexy")
-                if cfg["active"]:
-                    enabled.append((r, cfg))
         buttons = []
-        for r, cfg in enabled:
+        for r in subscribers:
             slot = r["slot"]
             display_name = (r["display_name"] or "").strip() or f"المشترك {slot}"
-            buttons.append([InlineKeyboardButton(f"{display_name} — {cfg['label']}", callback_data=f"flexy_credit:{event_id}:{slot}:flexy")])
+            buttons.append([InlineKeyboardButton(display_name, callback_data=f"flexy_credit:{event_id}:{slot}")])
         if not buttons:
             buttons = [[InlineKeyboardButton("لا يوجد مشترك نشط", callback_data="flexy_noop")]]
         await context.bot.send_message(chat_id=int(channel_id),
@@ -8079,32 +8077,29 @@ async def text_handler(update, context):
             await message.reply_text("أرسل منشورًا مُعاد توجيهه مباشرة من القناة المطلوبة، وليس رابطًا أو نصًا منسوخًا.")
         return
 
-    # Edit an individual subscriber's Flexy/Ooredoo button label or deduction percentage.
-    if is_admin(user_id) and context.user_data.get("flexy_method_edit"):
-        edit = context.user_data.get("flexy_method_edit")
+    # Ooredoo per-subscriber button name/percentage editor.
+    if is_admin(user_id) and context.user_data.get("ooredoo_method_edit"):
+        slot, method_no, field = context.user_data["ooredoo_method_edit"]
         if text.lower() == "/cancel":
-            context.user_data.pop("flexy_method_edit", None)
-            await message.reply_text("تم إلغاء تعديل الزر.")
+            context.user_data.pop("ooredoo_method_edit", None)
+            await message.reply_text("تم إلغاء تعديل زر Ooredoo.")
             return
-        slot, key, field = int(edit["slot"]), edit["key"], edit["field"]
-        with db() as conn:
-            cfg = get_method_config(conn, slot, key)
+        try:
             if field == "name":
                 value = text.strip()
-                if not value or len(value) > 30:
-                    await message.reply_text("❌ الاسم يجب أن يكون بين حرف واحد و30 حرفًا."); return
-                conn.execute("UPDATE flexy_subscriber_methods SET label=?,updated_at=? WHERE slot=? AND method_key=?", (value, now_text(), slot, key))
-                response = f"✅ تم تغيير اسم الزر إلى: {value}"
+                if not value or len(value) > 30: raise ValueError
+                with db() as conn:
+                    conn.execute("UPDATE ooredoo_subscriber_methods SET name=?,updated_at=? WHERE slot=? AND method_no=?", (value,now_text(),slot,method_no))
+                await message.reply_text(f"✅ تم حفظ اسم الزر: {value}")
             else:
-                try:
-                    pct = Decimal(text.replace(",", "."))
-                    if not pct.is_finite() or pct < 0 or pct > 100: raise ValueError
-                except Exception:
-                    await message.reply_text("❌ أرسل نسبة من 0 إلى 100، مثال 13.5."); return
-                conn.execute("UPDATE flexy_subscriber_methods SET deduction_percent=?,updated_at=? WHERE slot=? AND method_key=?", (float(pct), now_text(), slot, key))
-                response = f"✅ تم حفظ نسبة اقتطاع {cfg['label']}: {pct.normalize()}%"
-        context.user_data.pop("flexy_method_edit", None)
-        await message.reply_text(response)
+                pct = Decimal(text.replace(",", "."))
+                if not pct.is_finite() or pct < 0 or pct > 100: raise ValueError
+                with db() as conn:
+                    conn.execute("UPDATE ooredoo_subscriber_methods SET deduction_percent=?,updated_at=? WHERE slot=? AND method_no=?", (float(pct),now_text(),slot,method_no))
+                await message.reply_text(f"✅ تم حفظ نسبة الاقتطاع للزر {method_no}: {pct.normalize()}%")
+            context.user_data.pop("ooredoo_method_edit", None)
+        except (ValueError, InvalidOperation):
+            await message.reply_text("❌ البيانات غير صالحة. أعد الإرسال أو /cancel للإلغاء.")
         return
 
     # Set a subscriber's public button label (name only; no emoji).
