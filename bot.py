@@ -58,6 +58,12 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
+# Optional Telethon user session used to send Telegram Remote commands as the
+# owner's personal Telegram account (Telegram Remote ignores bot-authored commands).
+SIM_USER_CLIENT = None
+SIM_USER_EVENTS = None
+SIM_USER_HANDLER = None
+
 async def send_system_log(bot, message, level="INFO"):
     """Send a concise operational log to the admin-configured private log channel."""
     channel_id = get_setting("system_log_channel_id", "").strip()
@@ -246,17 +252,12 @@ def _sim_balance_money(value):
     return f"{value:,.2f}".rstrip("0").rstrip(".")
 
 
-async def sim_balance_receive(update, context):
-    """Capture Telegram Remote USSD result messages posted in the configured group."""
-    msg = update.effective_message
-    chat = update.effective_chat
-    if not msg or not chat or chat.type not in ("group", "supergroup"):
+async def sim_balance_process_raw(application, group_id, raw):
+    """Process one Telegram Remote USSD result, regardless of which client received it."""
+    if not raw or "[Send USSD]" not in raw:
         return False
     target = get_setting("sim_balance_group_id", "").strip()
-    if not target or str(chat.id) != target:
-        return False
-    raw = msg.text or msg.caption or ""
-    if "[Send USSD]" not in raw:
+    if not target or str(group_id) != target:
         return False
     sim_no = 1 if "*710#" in raw else (2 if "*200#" in raw else 0)
     if not sim_no:
@@ -322,13 +323,86 @@ async def sim_balance_receive(update, context):
             lines.append(f"📉 مجموع النقصان اليوم: {_sim_balance_money(dec)} DA")
         lines.append(f"\n🕒 {datetime.now(STORE_TZ).strftime('%Y-%m-%d %H:%M:%S')}")
         try:
-            await context.bot.send_message(chat_id=chat.id, text="\n".join(lines))
+            await application.bot.send_message(chat_id=int(group_id), text="\n".join(lines))
         except Exception:
             logger.exception("Failed to publish SIM balance report")
         set_setting("sim_balance_cycle_got_1", "0")
         set_setting("sim_balance_cycle_got_2", "0")
         set_setting("sim_balance_cycle_active", "0")
     return True
+
+
+async def sim_balance_receive(update, context):
+    """Fallback receiver if Telegram delivers a result to the Bot API client."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.type not in ("group", "supergroup"):
+        return False
+    raw = msg.text or msg.caption or ""
+    return await sim_balance_process_raw(context.application, chat.id, raw)
+
+
+async def sim_user_remote_event(event, application):
+    """Receive Telegram Remote bot replies through the authenticated user session."""
+    try:
+        raw = event.raw_text or ""
+        if "[Send USSD]" not in raw:
+            return
+        await sim_balance_process_raw(application, event.chat_id, raw)
+    except Exception:
+        logger.exception("Could not process Telegram Remote result via user session")
+
+
+async def attach_sim_user_group(application, group_id):
+    """Attach/re-attach the Telethon response listener to the configured group."""
+    global SIM_USER_EVENTS, SIM_USER_HANDLER
+    if SIM_USER_CLIENT is None or not SIM_USER_CLIENT.is_connected():
+        return False
+    try:
+        from telethon import events
+        if SIM_USER_HANDLER is not None and SIM_USER_EVENTS is not None:
+            SIM_USER_CLIENT.remove_event_handler(SIM_USER_HANDLER, SIM_USER_EVENTS)
+        async def _handler(event):
+            await sim_user_remote_event(event, application)
+        SIM_USER_HANDLER = _handler
+        SIM_USER_EVENTS = events.NewMessage(chats=int(group_id))
+        SIM_USER_CLIENT.add_event_handler(SIM_USER_HANDLER, SIM_USER_EVENTS)
+        logger.info("Telethon listener attached to SIM balance group %s", group_id)
+        return True
+    except Exception:
+        logger.exception("Could not attach Telegram Remote listener to group %s", group_id)
+        return False
+
+
+async def start_sim_user_client(application):
+    """Connect Telethon using a pre-authorized StringSession from hosting secrets."""
+    global SIM_USER_CLIENT, SIM_USER_EVENTS
+    api_id = (os.getenv("TELETHON_API_ID") or "").strip()
+    api_hash = (os.getenv("TELETHON_API_HASH") or "").strip()
+    session = (os.getenv("TELETHON_SESSION") or "").strip()
+    if not (api_id and api_hash and session):
+        logger.warning("SIM monitoring user session not configured; set TELETHON_API_ID, TELETHON_API_HASH and TELETHON_SESSION")
+        return False
+    try:
+        from telethon import TelegramClient, events
+        from telethon.sessions import StringSession
+        SIM_USER_CLIENT = TelegramClient(StringSession(session), int(api_id), api_hash)
+        await SIM_USER_CLIENT.connect()
+        if not await SIM_USER_CLIENT.is_user_authorized():
+            logger.error("Telethon session is not authorized; regenerate TELETHON_SESSION")
+            await SIM_USER_CLIENT.disconnect()
+            SIM_USER_CLIENT = None
+            return False
+        group_id = get_setting("sim_balance_group_id", "").strip()
+        if group_id:
+            await attach_sim_user_group(application, group_id)
+        application.create_task(SIM_USER_CLIENT.run_until_disconnected(), name="sim-balance-telethon")
+        logger.info("SIM monitoring Telegram user session connected")
+        return True
+    except Exception:
+        SIM_USER_CLIENT = None
+        logger.exception("Could not start Telethon user session for SIM monitoring")
+        return False
 
 
 async def sim_balance_start_cycle(application, group_id):
@@ -354,12 +428,14 @@ async def sim_balance_start_cycle(application, group_id):
     set_setting("sim_balance_cycle_delta_1", "FIRST")
     set_setting("sim_balance_cycle_delta_2", "FIRST")
     try:
-        await application.bot.send_message(chat_id=int(group_id), text="/sendussd 1 *710#")
+        if SIM_USER_CLIENT is None or not SIM_USER_CLIENT.is_connected():
+            raise RuntimeError("جلسة Telegram الشخصية غير متصلة. تحقق من TELETHON_SESSION")
+        await SIM_USER_CLIENT.send_message(int(group_id), "/sendussd 1 *710#")
         await asyncio.sleep(20)
-        await application.bot.send_message(chat_id=int(group_id), text="/sendussd 2 *200#")
+        await SIM_USER_CLIENT.send_message(int(group_id), "/sendussd 2 *200#")
     except Exception:
         set_setting("sim_balance_cycle_active", "0")
-        logger.exception("Could not send both SIM USSD requests")
+        logger.exception("Could not send both SIM USSD requests through the personal Telegram session")
         raise
     return True, "📡 تم إرسال طلبي Djezzy وOoredoo مرة واحدة. ننتظر رد الشريحتين لإعداد التقرير."
 
@@ -400,6 +476,8 @@ async def set_balance_group_command(update, context):
         return
     set_setting("sim_balance_group_id", str(chat.id))
     set_setting("sim_balance_enabled", "1")
+    if SIM_USER_CLIENT is not None and SIM_USER_CLIENT.is_connected():
+        await attach_sim_user_group(context.application, chat.id)
     set_setting("sim_balance_next_run", (datetime.now(STORE_TZ) + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"))
     await message.reply_text("✅ تم ربط هذه المجموعة بمراقبة أرصدة الشرائح.\nأول فحص آلي بعد ساعة، ثم كل ساعة.\nللفحص الآن استعمل /balancecheck.\nللإيقاف استعمل /balanceoff.")
 
@@ -429,6 +507,7 @@ async def balance_off_command(update, context):
 
 
 async def post_init(application):
+    await start_sim_user_client(application)
     application.create_task(sim_balance_hourly_loop(application), name="sim-balance-hourly-loop")
     application.create_task(scheduled_broadcast_loop(application), name="scheduled-broadcast-loop")
     application.create_task(store_schedule_loop(application), name="store-schedule-loop")
