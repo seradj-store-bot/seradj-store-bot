@@ -652,15 +652,20 @@ async def balance_off_command(update, context):
 
 
 async def post_init(application):
-    # Start Telethon once, then let the supervisor reconnect if its session
-    # drops. All persistent loops are explicitly cancelled in post_stop.
-    await start_sim_user_client(application)
+    # Do not await Telethon connection here. PTB starts polling only after
+    # post_init returns; a stalled user-session connect could leave the process
+    # running while the bot never receives /start or other updates.
+    logger.info("post_init: starting background services; Telegram polling can proceed")
     _track_sim_lifecycle_task(sim_user_supervisor_loop(application), "sim-user-supervisor")
     _track_sim_lifecycle_task(sim_balance_hourly_loop(application), "sim-balance-hourly-loop")
     _track_sim_lifecycle_task(scheduled_broadcast_loop(application), "scheduled-broadcast-loop")
     _track_sim_lifecycle_task(store_schedule_loop(application), "store-schedule-loop")
     _track_sim_lifecycle_task(marketing_reminder_loop(application), "marketing-reminder-loop")
-    await send_system_log(application.bot, "🟢 تم تشغيل البوت بنجاح.", "START")
+    _track_sim_lifecycle_task(
+        send_system_log(application.bot, "🟢 تم تشغيل البوت بنجاح.", "START"),
+        "startup-system-log",
+    )
+    logger.info("post_init: completed; Telegram polling should now start")
 
 CANCEL_WORDS = {
     "إلغاء", "الغاء", "❌ إلغاء", "/cancel"
