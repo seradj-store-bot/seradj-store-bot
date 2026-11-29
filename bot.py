@@ -4502,7 +4502,7 @@ async def callback_handler(update, context):
         await query.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(rows)); await query.answer(); return
     if data.startswith("flexy_method_toggle:"):
         try:
-            _, _, slot_text, key = data.split(":")
+            _, slot_text, key = data.split(":")
             slot = int(slot_text)
             if key not in ("flexy", "ooredoo") or not 1 <= slot <= 10: raise ValueError
         except Exception:
