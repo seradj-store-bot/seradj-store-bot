@@ -215,7 +215,187 @@ async def scheduled_broadcast_loop(application):
             logger.exception("Scheduled broadcast loop failed")
         await asyncio.sleep(15)
 
+
+
+# =========================
+# مراقبة أرصدة شرائح Djezzy / Ooredoo عبر Telegram Remote
+# =========================
+
+def _sim_balance_extract(raw_text, sim_no):
+    """Return main Crédit amount only; ignore bonus/data/forfait amounts."""
+    text = raw_text or ""
+    expected = "*710#" if sim_no == 1 else "*200#"
+    if "[Send USSD]" not in text or expected not in text:
+        return None
+    content_match = re.search(r"Content\s*:\s*(.*)", text, re.IGNORECASE | re.DOTALL)
+    if not content_match:
+        return None
+    content = content_match.group(1)
+    match = re.search(r"Cr[eé]dit\s*:?\s*([0-9][0-9\s.,]*)\s*(?:DA)?\b", content, re.IGNORECASE)
+    if not match:
+        return None
+    number = match.group(1).replace(" ", "").replace(",", ".")
+    try:
+        value = float(number)
+        return round(value, 2) if value >= 0 else None
+    except ValueError:
+        return None
+
+
+def _sim_balance_money(value):
+    return f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+async def sim_balance_receive(update, context):
+    """Capture Telegram Remote USSD result messages posted in the configured group."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.type not in ("group", "supergroup"):
+        return False
+    target = get_setting("sim_balance_group_id", "").strip()
+    if not target or str(chat.id) != target:
+        return False
+    raw = msg.text or msg.caption or ""
+    if "[Send USSD]" not in raw:
+        return False
+    sim_no = 1 if "*710#" in raw else (2 if "*200#" in raw else 0)
+    if not sim_no:
+        return False
+    amount = _sim_balance_extract(raw, sim_no)
+    if amount is None:
+        logger.warning("Could not parse SIM %s USSD balance response: %r", sim_no, raw[:500])
+        return True
+
+    today = datetime.now(STORE_TZ).strftime("%Y-%m-%d")
+    previous_raw = get_setting(f"sim_balance_last_{sim_no}", "")
+    previous = None
+    try:
+        if previous_raw:
+            previous = float(previous_raw)
+    except ValueError:
+        previous = None
+    delta = (amount - previous) if previous is not None else None
+
+    # Reset daily movement totals on the first valid reading of a new local day.
+    if get_setting("sim_balance_daily_date", "") != today:
+        set_setting("sim_balance_daily_date", today)
+        for key in ("djezzy_in", "djezzy_out", "ooredoo_in", "ooredoo_out"):
+            set_setting(f"sim_balance_daily_{key}", "0")
+
+    if delta is not None:
+        prefix = "djezzy" if sim_no == 1 else "ooredoo"
+        if delta > 0:
+            key = f"sim_balance_daily_{prefix}_in"
+            set_setting(key, str(round(float(get_setting(key, "0")) + delta, 2)))
+        elif delta < 0:
+            key = f"sim_balance_daily_{prefix}_out"
+            set_setting(key, str(round(float(get_setting(key, "0")) + abs(delta), 2)))
+
+    set_setting(f"sim_balance_last_{sim_no}", str(amount))
+    set_setting(f"sim_balance_last_time_{sim_no}", datetime.now(STORE_TZ).strftime("%Y-%m-%d %H:%M:%S"))
+    set_setting(f"sim_balance_cycle_got_{sim_no}", "1")
+    set_setting(f"sim_balance_cycle_delta_{sim_no}", "FIRST" if delta is None else str(round(delta, 2)))
+
+    # Publish one combined report after both USSD responses have arrived.
+    if get_setting("sim_balance_cycle_got_1", "0") == "1" and get_setting("sim_balance_cycle_got_2", "0") == "1":
+        lines = ["📊 تقرير أرصدة الشرائح"]
+        for no, label in ((1, "Djezzy – SIM 1"), (2, "Ooredoo – SIM 2")):
+            current = float(get_setting(f"sim_balance_last_{no}", "0"))
+            delta_text = get_setting(f"sim_balance_cycle_delta_{no}", "FIRST")
+            if delta_text == "FIRST":
+                change = "🆕 قراءة أولى (تم اعتمادها كنقطة بداية)"
+            else:
+                d = float(delta_text)
+                change = (f"📈 زاد {_sim_balance_money(d)} DA" if d > 0 else
+                          f"📉 نقص {_sim_balance_money(abs(d))} DA" if d < 0 else "➖ لا يوجد تغيير")
+            lines.extend([f"\n{'🟢' if no == 1 else '🔵'} {label}", f"💰 الرصيد الحالي: {_sim_balance_money(current)} DA", change])
+            prefix = "djezzy" if no == 1 else "ooredoo"
+            inc = float(get_setting(f"sim_balance_daily_{prefix}_in", "0"))
+            dec = float(get_setting(f"sim_balance_daily_{prefix}_out", "0"))
+            lines.append(f"📈 مجموع الزيادة اليوم: {_sim_balance_money(inc)} DA")
+            lines.append(f"📉 مجموع النقصان اليوم: {_sim_balance_money(dec)} DA")
+        lines.append(f"\n🕒 {datetime.now(STORE_TZ).strftime('%Y-%m-%d %H:%M:%S')}")
+        try:
+            await context.bot.send_message(chat_id=chat.id, text="\n".join(lines))
+        except Exception:
+            logger.exception("Failed to publish SIM balance report")
+        set_setting("sim_balance_cycle_got_1", "0")
+        set_setting("sim_balance_cycle_got_2", "0")
+    return True
+
+
+async def sim_balance_hourly_loop(application):
+    """Request both SIM balances hourly in sequence; result messages complete the report."""
+    while True:
+        try:
+            group_id = get_setting("sim_balance_group_id", "").strip()
+            enabled = get_setting("sim_balance_enabled", "0") == "1"
+            if group_id and enabled:
+                now = datetime.now(STORE_TZ)
+                next_run = get_setting("sim_balance_next_run", "")
+                due = True
+                if next_run:
+                    try:
+                        due = now >= datetime.strptime(next_run, "%Y-%m-%d %H:%M:%S").replace(tzinfo=STORE_TZ)
+                    except ValueError:
+                        due = True
+                if due:
+                    set_setting("sim_balance_cycle_got_1", "0")
+                    set_setting("sim_balance_cycle_got_2", "0")
+                    set_setting("sim_balance_cycle_started", now.strftime("%Y-%m-%d %H:%M:%S"))
+                    # Schedule next attempt one hour later before sending to prevent duplicate runs.
+                    set_setting("sim_balance_next_run", (now + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"))
+                    await application.bot.send_message(chat_id=int(group_id), text="/sendussd 1 *710#")
+                    await asyncio.sleep(20)
+                    await application.bot.send_message(chat_id=int(group_id), text="/sendussd 2 *200#")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Hourly SIM balance request failed")
+        await asyncio.sleep(10)
+
+
+async def set_balance_group_command(update, context):
+    user, chat, message = update.effective_user, update.effective_chat, update.effective_message
+    if not user or not is_admin(user.id):
+        await message.reply_text("⛔ هذا الأمر خاص بمالك المتجر.")
+        return
+    if not chat or chat.type not in ("group", "supergroup"):
+        await message.reply_text("استعمل الأمر داخل المجموعة التي تريد وصول تقرير الأرصدة إليها.")
+        return
+    set_setting("sim_balance_group_id", str(chat.id))
+    set_setting("sim_balance_enabled", "1")
+    set_setting("sim_balance_next_run", "")
+    await message.reply_text("✅ تم ربط هذه المجموعة بمراقبة أرصدة الشرائح.\nسيطلب البوت رصيد Djezzy ثم Ooredoo كل ساعة.\nالأوامر: /balancecheck للفحص الآن، /balanceoff للإيقاف.")
+
+
+async def balance_check_command(update, context):
+    user, chat, message = update.effective_user, update.effective_chat, update.effective_message
+    if not user or not is_admin(user.id):
+        return
+    target = get_setting("sim_balance_group_id", "").strip()
+    if not target:
+        await message.reply_text("❌ اربط المجموعة أولاً باستعمال /setbalancegroup داخلها.")
+        return
+    set_setting("sim_balance_enabled", "1")
+    set_setting("sim_balance_next_run", (datetime.now(STORE_TZ) + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"))
+    set_setting("sim_balance_cycle_got_1", "0")
+    set_setting("sim_balance_cycle_got_2", "0")
+    await context.bot.send_message(chat_id=int(target), text="/sendussd 1 *710#")
+    await asyncio.sleep(20)
+    await context.bot.send_message(chat_id=int(target), text="/sendussd 2 *200#")
+    await message.reply_text("📡 تم طلب رصيد الشريحتين. انتظر رد Telegram Remote في المجموعة.")
+
+
+async def balance_off_command(update, context):
+    if not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    set_setting("sim_balance_enabled", "0")
+    await update.effective_message.reply_text("⏸️ تم إيقاف طلب الأرصدة كل ساعة.")
+
+
 async def post_init(application):
+    application.create_task(sim_balance_hourly_loop(application), name="sim-balance-hourly-loop")
     application.create_task(scheduled_broadcast_loop(application), name="scheduled-broadcast-loop")
     application.create_task(store_schedule_loop(application), name="store-schedule-loop")
     application.create_task(marketing_reminder_loop(application), name="marketing-reminder-loop")
@@ -7992,6 +8172,12 @@ async def text_handler(update, context):
     # Work groups only receive shop orders and shipping receipts. Do not show
     # customer keyboards or answer normal staff conversation with the shop fallback.
     if chat and chat.type in ("group", "supergroup"):
+        # Telegram Remote USSD replies are parsed separately from Flexy SMS.
+        try:
+            if await sim_balance_receive(update, context):
+                return
+        except Exception:
+            logger.exception("SIM balance response parser failed")
         # Flexy SMS listener is isolated from shop order workflows.
         try:
             await flexy_receive_sms(update, context)
@@ -10442,6 +10628,9 @@ def main():
     app.add_handler(CommandHandler("setflexysource", set_flexy_source_command))
     app.add_handler(CommandHandler("setooredoochannel", set_ooredoo_channel_command))
     app.add_handler(CommandHandler("setlogchannel", set_log_channel_command))
+    app.add_handler(CommandHandler("setbalancegroup", set_balance_group_command))
+    app.add_handler(CommandHandler("balancecheck", balance_check_command))
+    app.add_handler(CommandHandler("balanceoff", balance_off_command))
     # Channel posts are separate Telegram updates; ordinary text handlers do not receive them.
     app.add_handler(MessageHandler(
         filters.UpdateType.CHANNEL_POST | filters.UpdateType.EDITED_CHANNEL_POST,
