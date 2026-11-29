@@ -261,6 +261,12 @@ async def sim_balance_receive(update, context):
     sim_no = 1 if "*710#" in raw else (2 if "*200#" in raw else 0)
     if not sim_no:
         return False
+    # Ignore unsolicited/late replies and duplicate replies within the same cycle.
+    if get_setting("sim_balance_cycle_active", "0") != "1":
+        return True
+    if get_setting(f"sim_balance_cycle_got_{sim_no}", "0") == "1":
+        logger.info("Ignoring duplicate SIM %s USSD response in current cycle", sim_no)
+        return True
     amount = _sim_balance_extract(raw, sim_no)
     if amount is None:
         logger.warning("Could not parse SIM %s USSD balance response: %r", sim_no, raw[:500])
@@ -321,7 +327,41 @@ async def sim_balance_receive(update, context):
             logger.exception("Failed to publish SIM balance report")
         set_setting("sim_balance_cycle_got_1", "0")
         set_setting("sim_balance_cycle_got_2", "0")
+        set_setting("sim_balance_cycle_active", "0")
     return True
+
+
+async def sim_balance_start_cycle(application, group_id):
+    """Start one serialized SIM check; refuse overlapping manual/hourly runs."""
+    now = datetime.now(STORE_TZ)
+    active = get_setting("sim_balance_cycle_active", "0") == "1"
+    if active:
+        started_raw = get_setting("sim_balance_cycle_started", "")
+        try:
+            started = datetime.strptime(started_raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=STORE_TZ)
+            # A cycle that never received both replies must not block monitoring forever.
+            if (now - started).total_seconds() < 240:
+                return False, "⏳ فحص الأرصدة السابق ما زال جارياً. انتظر اكتماله قبل طلب فحص جديد."
+        except (ValueError, TypeError):
+            pass
+        logger.warning("Recovering stale SIM balance cycle lock")
+
+    # Acquire the lock before the first await so commands cannot start a second cycle.
+    set_setting("sim_balance_cycle_active", "1")
+    set_setting("sim_balance_cycle_started", now.strftime("%Y-%m-%d %H:%M:%S"))
+    set_setting("sim_balance_cycle_got_1", "0")
+    set_setting("sim_balance_cycle_got_2", "0")
+    set_setting("sim_balance_cycle_delta_1", "FIRST")
+    set_setting("sim_balance_cycle_delta_2", "FIRST")
+    try:
+        await application.bot.send_message(chat_id=int(group_id), text="/sendussd 1 *710#")
+        await asyncio.sleep(20)
+        await application.bot.send_message(chat_id=int(group_id), text="/sendussd 2 *200#")
+    except Exception:
+        set_setting("sim_balance_cycle_active", "0")
+        logger.exception("Could not send both SIM USSD requests")
+        raise
+    return True, "📡 تم إرسال طلبي Djezzy وOoredoo مرة واحدة. ننتظر رد الشريحتين لإعداد التقرير."
 
 
 async def sim_balance_hourly_loop(application):
@@ -340,14 +380,9 @@ async def sim_balance_hourly_loop(application):
                     except ValueError:
                         due = True
                 if due:
-                    set_setting("sim_balance_cycle_got_1", "0")
-                    set_setting("sim_balance_cycle_got_2", "0")
-                    set_setting("sim_balance_cycle_started", now.strftime("%Y-%m-%d %H:%M:%S"))
-                    # Schedule next attempt one hour later before sending to prevent duplicate runs.
+                    # Schedule the next hourly check before starting this cycle.
                     set_setting("sim_balance_next_run", (now + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"))
-                    await application.bot.send_message(chat_id=int(group_id), text="/sendussd 1 *710#")
-                    await asyncio.sleep(20)
-                    await application.bot.send_message(chat_id=int(group_id), text="/sendussd 2 *200#")
+                    await sim_balance_start_cycle(application, group_id)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -365,8 +400,8 @@ async def set_balance_group_command(update, context):
         return
     set_setting("sim_balance_group_id", str(chat.id))
     set_setting("sim_balance_enabled", "1")
-    set_setting("sim_balance_next_run", "")
-    await message.reply_text("✅ تم ربط هذه المجموعة بمراقبة أرصدة الشرائح.\nسيطلب البوت رصيد Djezzy ثم Ooredoo كل ساعة.\nالأوامر: /balancecheck للفحص الآن، /balanceoff للإيقاف.")
+    set_setting("sim_balance_next_run", (datetime.now(STORE_TZ) + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"))
+    await message.reply_text("✅ تم ربط هذه المجموعة بمراقبة أرصدة الشرائح.\nأول فحص آلي بعد ساعة، ثم كل ساعة.\nللفحص الآن استعمل /balancecheck.\nللإيقاف استعمل /balanceoff.")
 
 
 async def balance_check_command(update, context):
@@ -379,12 +414,11 @@ async def balance_check_command(update, context):
         return
     set_setting("sim_balance_enabled", "1")
     set_setting("sim_balance_next_run", (datetime.now(STORE_TZ) + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"))
-    set_setting("sim_balance_cycle_got_1", "0")
-    set_setting("sim_balance_cycle_got_2", "0")
-    await context.bot.send_message(chat_id=int(target), text="/sendussd 1 *710#")
-    await asyncio.sleep(20)
-    await context.bot.send_message(chat_id=int(target), text="/sendussd 2 *200#")
-    await message.reply_text("📡 تم طلب رصيد الشريحتين. انتظر رد Telegram Remote في المجموعة.")
+    try:
+        started, status = await sim_balance_start_cycle(context.application, target)
+        await message.reply_text(status)
+    except Exception:
+        await message.reply_text("❌ تعذر إرسال أوامر USSD. راجع سجل تشغيل البوت.")
 
 
 async def balance_off_command(update, context):
