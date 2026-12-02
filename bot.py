@@ -4135,6 +4135,34 @@ async def show_points_shop(message, user_id):
         f"يمكنك تحويل مضاعفات {points_rate} نقطة، والباقي يبقى محفوظًا.",
         reply_markup=InlineKeyboardMarkup(buttons))
 
+async def admin_dashboard_text():
+    """Build a compact live overview using the store's existing tables."""
+    with db() as conn:
+        users_total = int(conn.execute("SELECT COUNT(*) FROM users WHERE COALESCE(is_banned,0)=0").fetchone()[0])
+        traders_total = int(conn.execute("SELECT COUNT(*) FROM users WHERE account_type='trader' AND COALESCE(is_banned,0)=0").fetchone()[0])
+        pending_orders = int(conn.execute("SELECT COUNT(*) FROM orders WHERE status='pending'").fetchone()[0])
+        processing_orders = int(conn.execute("SELECT COUNT(*) FROM orders WHERE status='processing'").fetchone()[0])
+        pending_deposits = int(conn.execute("SELECT COUNT(*) FROM wallet_deposits WHERE status='pending'").fetchone()[0])
+        completed_orders = int(conn.execute("SELECT COUNT(*) FROM orders WHERE status='completed'").fetchone()[0])
+        active_games = int(conn.execute("SELECT COUNT(*) FROM games WHERE active=1").fetchone()[0])
+    store_state = "🟢 مفتوح" if store_is_open() else "🔴 مغلق"
+    if get_setting("store_hours_enabled", "0") != "1":
+        store_state += " (بدون توقيت محدد)"
+    return (
+        "🛠️ لوحة تحكم SERADJ STORE\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👥 المشتركين: {users_total:,} | التجار: {traders_total:,}\n"
+        f"📦 طلبات تنتظر المعالجة: {pending_orders:,}\n"
+        f"⚙️ طلبات قيد التنفيذ: {processing_orders:,}\n"
+        f"💰 تعبئات تنتظر الموافقة: {pending_deposits:,}\n"
+        f"✅ طلبات مكتملة: {completed_orders:,}\n"
+        f"🎮 الألعاب/التطبيقات المفعلة: {active_games:,}\n"
+        f"🏪 حالة المتجر: {store_state}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "استعمل أزرار الأقسام في لوحة المفاتيح الدائمة، أو حدّث الملخص من الزر أدناه."
+    )
+
+
 async def show_admin_panel(update, context):
     user_id = update.effective_user.id
 
@@ -4145,15 +4173,23 @@ async def show_admin_panel(update, context):
         )
         return
 
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 تحديث الملخص", callback_data="admin_dash_refresh")],
+        [InlineKeyboardButton("📦 الطلبات والعملاء", callback_data="admin_dash_orders"),
+         InlineKeyboardButton("💰 طلبات التعبئة", callback_data="admin_dash_deposits")],
+        [InlineKeyboardButton("👥 المشتركين والتجار", callback_data="admin_dash_users"),
+         InlineKeyboardButton("🛍️ إدارة المتجر", callback_data="admin_dash_store")],
+        [InlineKeyboardButton("📣 التسويق والتواصل", callback_data="admin_dash_marketing"),
+         InlineKeyboardButton("⚙️ إعدادات البوت", callback_data="admin_dash_settings")],
+    ])
     await update.effective_message.reply_text(
-        "🛠️ <b>لوحة تحكم SERADJ STORE</b>\n\n"
-        "اختار العملية لي حاب تديرها من الأزرار لي تحت.",
-        parse_mode="HTML",
-        reply_markup=ReplyKeyboardMarkup(
-            ADMIN_PANEL_MENU,
-            resize_keyboard=True,
-            is_persistent=True,
-        ),
+        await admin_dashboard_text(),
+        reply_markup=keyboard,
+    )
+    # Keep the persistent admin keyboard available for the existing workflows.
+    await update.effective_message.reply_text(
+        "⌨️ اختصارات الإدارة:",
+        reply_markup=ReplyKeyboardMarkup(ADMIN_PANEL_MENU, resize_keyboard=True, is_persistent=True),
     )
 
 
@@ -4742,6 +4778,38 @@ async def callback_handler(update, context):
     # Default for ordinary section/navigation callbacks; set True only when
     # a group/admin terminal order action is normalized to status:... below.
     group_order_terminal_action = False
+
+    if data.startswith("admin_dash_"):
+        if not is_admin(user_id):
+            await query.answer("هذا القسم خاص بمالك المتجر.", show_alert=True)
+            return
+        action = data[len("admin_dash_"):]
+        if action == "refresh":
+            await query.answer("تم تحديث الملخص.")
+            await edit_query_message(query, await admin_dashboard_text(), reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 تحديث الملخص", callback_data="admin_dash_refresh")],
+                [InlineKeyboardButton("📦 الطلبات والعملاء", callback_data="admin_dash_orders"), InlineKeyboardButton("💰 طلبات التعبئة", callback_data="admin_dash_deposits")],
+                [InlineKeyboardButton("👥 المشتركين والتجار", callback_data="admin_dash_users"), InlineKeyboardButton("🛍️ إدارة المتجر", callback_data="admin_dash_store")],
+                [InlineKeyboardButton("📣 التسويق والتواصل", callback_data="admin_dash_marketing"), InlineKeyboardButton("⚙️ إعدادات البوت", callback_data="admin_dash_settings")],
+            ]))
+            return
+        section_map = {
+            "orders": ("📦 الطلبات والعملاء", ADMIN_SUBMENUS["📦 الطلبات والعملاء"]),
+            "deposits": ("💰 طلبات التعبئة", [["💰 طلبات التعبئة"], ["🔙 لوحة الإدارة"]]),
+            "users": ("👥 المشتركين والتجار", ADMIN_SUBMENUS["👥 المشتركين والتجار"]),
+            "store": ("🛍️ إدارة المتجر", ADMIN_SUBMENUS["🛍️ إدارة المتجر"]),
+            "marketing": ("📣 التسويق والتواصل", ADMIN_SUBMENUS["📣 التسويق والتواصل"]),
+            "settings": ("⚙️ إعدادات البوت", ADMIN_SUBMENUS["⚙️ إعدادات البوت"]),
+        }
+        section_data = section_map.get(action)
+        if section_data:
+            section, rows = section_data
+            await query.answer(f"تم فتح قسم {section}.")
+            await query.message.reply_text(
+                f"{section}\n\nاختار العملية المطلوبة:",
+                reply_markup=ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True),
+            )
+            return
 
     if data == "contact:start":
         await query.answer()
@@ -5359,11 +5427,13 @@ async def callback_handler(update, context):
                    LEFT JOIN offers f ON f.id=o.offer_id WHERE o.id=?""",
                 (review_id,),
             ).fetchone()
-            # Opening the review action is the admin's confirmation that the order
-            # has entered review. Notify the customer only on the first transition.
-            notify_review_customer = bool(review and review["status"] == "pending")
-            if notify_review_customer:
+            # Every deliberate press of the review button sends a customer update.
+            # Move pending orders to processing and reflect that state in the review card.
+            notify_review_customer = bool(review)
+            if review and review["status"] == "pending":
                 conn.execute("UPDATE orders SET status='processing' WHERE id=? AND status='pending'", (review_id,))
+                review = dict(review)
+                review["status"] = "processing"
         if not review:
             await query.answer("الطلب غير موجود.", show_alert=True)
             return
@@ -5372,8 +5442,8 @@ async def callback_handler(update, context):
                 await context.bot.send_message(
                     chat_id=review["user_id"],
                     text=(f"👀 تم استلام طلبك #{review_id} من إدارة SERADJ STORE، "
-                          "وهو الآن قيد المراجعة والتحقق.\n\n"
-                          "سنرسل لك إشعاراً فور بدء التنفيذ أو عند اكتمال الطلب. ❤️"),
+                          f"وهو الآن قيد المراجعة والتحقق بواسطة {query.from_user.full_name}.\n\n"
+                          "سنرسل لك إشعاراً عند اكتمال الطلب أو إذا احتجنا معلومات إضافية. ❤️"),
                 )
             except Exception:
                 logger.exception("تعذر إرسال إشعار مراجعة الطلب للزبون (order=%s, user=%s)", review_id, review["user_id"])
@@ -5721,10 +5791,13 @@ async def callback_handler(update, context):
                 await query.answer("الطلب مغلق بالفعل.", show_alert=True); return
             if int(row["claimed_by"] or 0):
                 await query.answer("هذا الطلب استلمه عضو آخر بالفعل.", show_alert=True); return
-            conn.execute("UPDATE orders SET claimed_by=?, claimed_name=?, status='processing' WHERE id=? AND COALESCE(claimed_by,0)=0", (user_id, query.from_user.full_name, order_id))
-            check = conn.execute("SELECT claimed_by FROM orders WHERE id=?", (order_id,)).fetchone()
-            if not check or int(check["claimed_by"] or 0) != user_id:
-                await query.answer("سبقك عضو آخر واستلم الطلب.", show_alert=True); return
+            claimed_update = conn.execute(
+                "UPDATE orders SET claimed_by=?, claimed_name=?, status='processing' "
+                "WHERE id=? AND COALESCE(claimed_by,0)=0 AND status NOT IN ('completed','rejected')",
+                (user_id, query.from_user.full_name, order_id),
+            )
+            if claimed_update.rowcount != 1:
+                await query.answer("سبقك عضو آخر واستلم الطلب أو تمت معالجة الطلب.", show_alert=True); return
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ إتمام الطلب", callback_data=f"order_finish:{order_id}"),
              InlineKeyboardButton("❌ إلغاء الطلب", callback_data=f"order_cancel:{order_id}")],
@@ -5742,9 +5815,9 @@ async def callback_handler(update, context):
             try:
                 await context.bot.send_message(
                     chat_id=row["user_id"],
-                    text=(f"👀 تم استلام طلبك #{order_id} من فريق SERADJ STORE، "
+                    text=(f"📥 تم استلام طلبك #{order_id} من المساعد {query.from_user.full_name} في فريق SERADJ STORE، "
                           "وهو الآن قيد المراجعة والتحقق.\n\n"
-                          "سنرسل لك إشعاراً فور بدء التنفيذ أو عند اكتمال الطلب. ❤️"),
+                          "سنرسل لك إشعاراً عند اكتمال الطلب أو إذا احتجنا معلومات إضافية. ❤️"),
                 )
             except Exception:
                 logger.exception("تعذر إرسال إشعار استلام/مراجعة الطلب للزبون (order=%s, user=%s)", order_id, row["user_id"])
