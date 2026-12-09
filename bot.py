@@ -2449,7 +2449,16 @@ async def admin_person_card(query, target_id):
         [InlineKeyboardButton("💵 إضافة رصيد USD", callback_data=f"person_balance_usd:{target_id}")],
         [InlineKeyboardButton("✏️ تعديل رصيد USD", callback_data=f"person_balance_usd_edit:{target_id}")],
     ]
+    buttons.append([InlineKeyboardButton(
+        "⬇️ تحويل إلى زبون" if row["account_type"] == "trader" else "⬆️ ترقية إلى تاجر",
+        callback_data=f"account_type_set:{'customer' if row['account_type']=='trader' else 'trader'}:{target_id}"
+    )])
     if row["account_type"] == "trader":
+        trader_currency = "USD" if str(row["trader_wallet_currency"] or "DA").upper() == "USD" else "DA"
+        buttons.append([InlineKeyboardButton(
+            f"💱 تغيير محفظة التاجر (الحالية {trader_currency})",
+            callback_data=f"trader_currency_toggle:{target_id}"
+        )])
         buttons.append([InlineKeyboardButton("💵 منح سلفية للتاجر", callback_data=f"person_loan_grant:{target_id}")])
         buttons.append([InlineKeyboardButton("✏️ تعديل الدين", callback_data=f"person_debtedit:{target_id}")])
         buttons.append([InlineKeyboardButton("🧹 تصفير الدين", callback_data=f"person_debtzero:{target_id}")])
@@ -5389,7 +5398,7 @@ async def callback_handler(update, context):
             return
         is_private = query.message.chat.type == "private"
         if is_private and not is_admin(user_id):
-            await query.answer("هذا الإجراء خاص بمالك المتجر.", show_alert=True)
+            await query.answer("🚫 لا يمكنك إلغاء الطلب بعد تأكيده. تواصل مع إدارة SERADJ STORE عند الحاجة.", show_alert=True)
             return
         if not is_private and query.message.chat.type not in ("group", "supergroup"):
             await query.answer("هذا الإجراء متاح من الخاص أو قروب العمل.", show_alert=True)
@@ -6079,6 +6088,8 @@ async def callback_handler(update, context):
         return
 
     if data.startswith("account_type_set:"):
+        if not is_admin(user_id):
+            await query.answer("⛔ تغيير نوع الحساب خاص بالإدارة.", show_alert=True); return
         parts = data.split(":")
         if len(parts) != 3 or parts[1] not in ("customer", "trader"):
             await query.answer("طلب غير صالح.", show_alert=True)
@@ -6098,7 +6109,8 @@ async def callback_handler(update, context):
             await context.bot.send_message(target_id, f"ℹ️ تم تغيير نوع حسابك في {STORE_NAME} إلى: {label}.")
         except Exception:
             logger.exception("تعذر إشعار المستخدم بتغيير نوع الحساب")
-        await edit_query_message(query, f"✅ تم تغيير نوع الحساب إلى {label}.\nID: {target_id}\n" + ("يمكن للإدارة منح سلفية لهذا التاجر من بطاقة حسابه." if new_type == "trader" else "تم إيقاف صلاحيات التاجر. أي دين قائم يجب تسويته قبل التحويل."))
+        await query.answer(f"تم تغيير نوع الحساب إلى {label}.", show_alert=True)
+        await admin_person_card(query, target_id)
         return
 
     if data.startswith("loanreq_approve:") or data.startswith("loanreq_reject:"):
@@ -6500,6 +6512,59 @@ async def callback_handler(update, context):
             except Exception:
                 pass
             return
+
+    if data.startswith("traders_list:"):
+        if not is_admin(user_id):
+            await query.answer("⛔ هذا القسم خاص بالإدارة.", show_alert=True); return
+        raw = data.split(":", 1)[1]
+        if raw == "noop":
+            await query.answer(); return
+        try: page = max(0, int(raw))
+        except ValueError: page = 0
+        per_page = 10
+        with db() as conn:
+            total = int(conn.execute("SELECT COUNT(*) FROM users WHERE account_type='trader'").fetchone()[0])
+            rows = conn.execute(
+                "SELECT user_id,full_name,username,balance,balance_usd,trader_wallet_currency "
+                "FROM users WHERE account_type='trader' ORDER BY user_id DESC LIMIT ? OFFSET ?",
+                (per_page, page * per_page)).fetchall()
+        pages = max(1, (total + per_page - 1) // per_page); page = min(page, pages - 1)
+        buttons = []
+        for row in rows:
+            name = row["full_name"] or ("@" + row["username"] if row["username"] else str(row["user_id"]))
+            currency = "USD" if str(row["trader_wallet_currency"] or "DA").upper() == "USD" else "DA"
+            balance = float(row["balance_usd"] or 0) if currency == "USD" else int(row["balance"] or 0)
+            buttons.append([InlineKeyboardButton(f"{name} | {balance:g} {currency} | ID:{row['user_id']}"[:60], callback_data=f"person_view:{row['user_id']}")])
+        nav = []
+        if page > 0: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"traders_list:{page-1}"))
+        nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data="traders_list:noop"))
+        if page + 1 < pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"traders_list:{page+1}"))
+        buttons.append(nav)
+        buttons.append([InlineKeyboardButton("⏳ طلبات الترقية المعلقة", callback_data="trader_requests_page:0")])
+        buttons.append([InlineKeyboardButton("🔙 لوحة الإدارة", callback_data="adm_home")])
+        await edit_query_message(query, f"👥 التجار المعتمدون — {total}\\nاختر تاجراً لفتح بطاقة التحكم:", reply_markup=InlineKeyboardMarkup(buttons))
+        return
+
+    if data.startswith("trader_currency_toggle:"):
+        if not is_admin(user_id):
+            await query.answer("⛔ هذا الإجراء خاص بالإدارة.", show_alert=True); return
+        try: target = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.answer("معرّف غير صالح.", show_alert=True); return
+        with db() as conn:
+            trader = conn.execute("SELECT account_type,trader_wallet_currency FROM users WHERE user_id=?", (target,)).fetchone()
+            if not trader or trader["account_type"] != "trader":
+                await query.answer("هذا الحساب ليس تاجراً معتمداً.", show_alert=True); return
+            current = "USD" if str(trader["trader_wallet_currency"] or "DA").upper() == "USD" else "DA"
+            new_currency = "DA" if current == "USD" else "USD"
+            conn.execute("UPDATE users SET trader_wallet_currency=? WHERE user_id=?", (new_currency, target))
+        try:
+            await context.bot.send_message(target, f"💱 غيّرت الإدارة عملة محفظة التاجر إلى {new_currency}. رصيد العملة الأخرى لم يتم تحويله أو حذفه.")
+        except Exception:
+            logger.exception("تعذر إشعار التاجر بتغيير عملة المحفظة")
+        await query.answer(f"تم تغيير عملة محفظة التاجر إلى {new_currency}.", show_alert=True)
+        await admin_person_card(query, target)
+        return
 
     if data.startswith("trader_requests_page:"):
         if not is_admin(user_id):
@@ -10853,10 +10918,17 @@ async def text_handler(update, context):
 
         if text == "👥 إدارة التجار":
             with db() as conn:
-                total=int(conn.execute("SELECT COUNT(*) FROM users WHERE trader_requested=1 AND account_type!='trader'").fetchone()[0])
-            if not total:
-                await message.reply_text("لا توجد طلبات تاجر معلّقة.", reply_markup=admin_keyboard()); return
-            await message.reply_text("🏪 طلبات حسابات التجار:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"عرض الطلبات المعلّقة ({total})",callback_data="trader_requests_page:0")]])); return
+                total = int(conn.execute("SELECT COUNT(*) FROM users WHERE account_type='trader'").fetchone()[0])
+                pending = int(conn.execute("SELECT COUNT(*) FROM users WHERE trader_requested=1 AND account_type!='trader'").fetchone()[0])
+            await message.reply_text(
+                f"🏪 إدارة التجار\n\n👥 التجار المعتمدون: {total}\n⏳ طلبات الترقية المعلقة: {pending}",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(f"👥 قائمة التجار ({total})", callback_data="traders_list:0")],
+                    [InlineKeyboardButton(f"⏳ طلبات الترقية ({pending})", callback_data="trader_requests_page:0")],
+                    [InlineKeyboardButton("🔙 لوحة الإدارة", callback_data="adm_home")],
+                ])
+            )
+            return
 
         if text == "⏰ إشعار مجدول":
             context.user_data["admin_step"] = "scheduled_broadcast_message"
