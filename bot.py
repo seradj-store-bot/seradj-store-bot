@@ -8624,6 +8624,51 @@ async def text_handler(update, context):
         return
     user_id = update.effective_user.id
     text = (message.text or "").strip()
+
+    # Handle the order-completion text flow in the admin's private chat too.
+    # The group-only branch above cannot receive private messages, which caused
+    # the normal "unrecognized request" fallback after the admin typed the text.
+    if context.user_data.get("awaiting_order_completion_text"):
+        if not is_admin(user_id):
+            await message.reply_text("⛔ هذه الخطوة خاصة بالإدارة.")
+            return
+        completion_order_id = int(context.user_data.get("awaiting_order_completion_text"))
+        expected_chat = context.user_data.get("order_completion_chat_id")
+        if expected_chat and message.chat_id != int(expected_chat):
+            await message.reply_text("أرسل نص الإتمام في نفس محادثة الطلب.")
+            return
+        if text.lower() == "/cancel":
+            context.user_data.pop("awaiting_order_completion_text", None)
+            context.user_data.pop("order_completion_chat_id", None)
+            await message.reply_text("تم إلغاء كتابة رسالة الإتمام.")
+            return
+        if len(text) < 2:
+            await message.reply_text("اكتب رسالة واضحة من حرفين على الأقل.")
+            return
+        with db() as conn:
+            order_row = conn.execute(
+                "SELECT status FROM orders WHERE id=?", (completion_order_id,)
+            ).fetchone()
+            if not order_row or order_row["status"] in ("completed", "rejected"):
+                context.user_data.pop("awaiting_order_completion_text", None)
+                context.user_data.pop("order_completion_chat_id", None)
+                await message.reply_text("الطلب غير متاح أو تمت معالجته.")
+                return
+            conn.execute(
+                "UPDATE orders SET completion_message=? WHERE id=?",
+                (text, completion_order_id),
+            )
+        context.user_data.pop("awaiting_order_completion_text", None)
+        context.user_data.pop("order_completion_chat_id", None)
+        await message.reply_text(
+            f"✅ تم حفظ رسالة الطلب #{completion_order_id}. اضغط لتأكيد الإتمام وإرسالها للزبون:",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ تأكيد الإتمام وإرسال النص", callback_data=f"status:{completion_order_id}:completed")],
+                [InlineKeyboardButton("❌ إلغاء", callback_data=f"order_finish_back:{completion_order_id}")],
+            ]),
+        )
+        return
+
     # Private system-log channel setup: admin forwards a post from the target channel.
     if is_admin(user_id) and context.user_data.get("system_log_channel_setup"):
         origin = getattr(message, "forward_origin", None)
