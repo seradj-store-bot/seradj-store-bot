@@ -4385,11 +4385,23 @@ async def admin_choose_manage_game(query, page=0):
 # عرض جميع الطلبات للإدارة
 # =========================
 
-async def admin_all_orders(query, page=0):
+async def admin_all_orders(query, page=0, search_term=None):
     page=max(0, int(page or 0)); per_page=12
+    search_term = (search_term or "").strip()
+    where = ""
+    params = []
+    if search_term:
+        where = "WHERE (CAST(o.id AS TEXT) LIKE ? OR CAST(o.user_id AS TEXT) LIKE ? OR COALESCE(o.player_id,'') LIKE ? OR COALESCE(g.name,'') LIKE ? OR COALESCE(f.name,'') LIKE ?)"
+        like = f"%{search_term}%"
+        params = [like, like, like, like, like]
     with db() as conn:
+        total_orders = int(conn.execute(
+            f"SELECT COUNT(*) FROM orders o LEFT JOIN games g ON g.id=o.game_id LEFT JOIN offers f ON f.id=o.offer_id {where}", params
+        ).fetchone()[0])
+        pages=max(1,(total_orders + per_page - 1)//per_page)
+        page=min(page,pages-1)
         orders = conn.execute(
-            """
+            f"""
             SELECT o.id, o.user_id, o.game_id, o.offer_id,
                    o.player_id, o.payment_method, o.price,
                    o.status, o.created_at,
@@ -4398,47 +4410,40 @@ async def admin_all_orders(query, page=0):
             FROM orders o
             LEFT JOIN games g ON g.id = o.game_id
             LEFT JOIN offers f ON f.id = o.offer_id
+            {where}
             ORDER BY o.id DESC
             LIMIT ? OFFSET ?
             """,
-            (per_page, page * per_page),
+            params + [per_page, page * per_page],
         ).fetchall()
-        total_orders = int(conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
 
     if not orders:
-        await edit_query_message(query, 
-            "📦 ما كاين حتى طلب في المتجر حاليا.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔙 رجوع", callback_data="adm_home")]
-            ]),
-        )
+        msg = "🔎 ما لقيتش طلبات تطابق البحث." if search_term else "📦 ما كاين حتى طلب في المتجر حاليا."
+        buttons = [[InlineKeyboardButton("🔎 بحث جديد", callback_data="adm_orders_search")],
+                   [InlineKeyboardButton("📋 كل الطلبات", callback_data="adm_orders:0")],
+                   [InlineKeyboardButton("🔙 رجوع", callback_data="adm_home")]]
+        await edit_query_message(query, msg, reply_markup=InlineKeyboardMarkup(buttons))
         return
 
     buttons = []
-
     for order in orders:
-        buttons.append([
-            InlineKeyboardButton(
-                f"#{order['id']} | {status_label(order['status'])}",
-                callback_data=f"order_view:{order['id']}",
-            )
-        ])
+        buttons.append([InlineKeyboardButton(
+            f"#{order['id']} | {status_label(order['status'])}",
+            callback_data=f"order_view:{order['id']}:{page}",
+        )])
 
-    pages=(total_orders + per_page - 1)//per_page
     nav=[]
-    if page>0: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"adm_orders:{page-1}"))
-    nav.append(InlineKeyboardButton(f"{page+1}/{max(1,pages)}", callback_data="adm_orders:noop"))
-    if page+1<pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"adm_orders:{page+1}"))
+    page_prefix = "adm_orders_search_page" if search_term else "adm_orders"
+    if page>0: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"{page_prefix}:{page-1}"))
+    nav.append(InlineKeyboardButton(f"{page+1}/{max(1,pages)}", callback_data=f"{page_prefix}:noop"))
+    if page+1<pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"{page_prefix}:{page+1}"))
     buttons.append(nav)
-    buttons.append([
-        InlineKeyboardButton("🔄 تحديث", callback_data=f"adm_orders:{page}"),
-        InlineKeyboardButton("🔙 رجوع", callback_data="adm_home"),
-    ])
-
-    await edit_query_message(query, 
-        f"📋 <b>طلبات المتجر — {total_orders} طلب</b>\n\n"
-        "اختار طلب باش تشوف التفاصيل وتبدل حالته.",
-        parse_mode="HTML",
+    buttons.append([InlineKeyboardButton("🔎 بحث", callback_data="adm_orders_search"),
+                    InlineKeyboardButton("🔄 تحديث", callback_data=f"{page_prefix}:{page}")])
+    buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data="adm_home")])
+    title = f"📋 نتائج البحث عن: {search_term}" if search_term else "📋 طلبات المتجر"
+    await edit_query_message(query,
+        f"{title} — {total_orders} طلب\n\nاختار طلب باش تشوف التفاصيل وتبدل حالته.",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
@@ -4447,7 +4452,7 @@ async def admin_all_orders(query, page=0):
 # تفاصيل طلب للإدارة
 # =========================
 
-async def admin_order_details(query, order_id):
+async def admin_order_details(query, order_id, return_page=0, search_mode=False):
     with db() as conn:
         order = conn.execute(
             """
@@ -4502,7 +4507,7 @@ async def admin_order_details(query, order_id):
         [
             InlineKeyboardButton(
                 "🔙 جميع الطلبات",
-                callback_data="adm_orders",
+                callback_data=(f"adm_orders_search_page:{return_page}" if search_mode else f"adm_orders:{return_page}"),
             )
         ],
     ]
@@ -6750,11 +6755,19 @@ async def callback_handler(update, context):
         )
 
     # عرض الطلبات
+    elif data == "adm_orders_search":
+        context.user_data["awaiting_admin_order_search"] = True
+        await query.message.reply_text("🔎 أرسل كلمة البحث أو رقم الطلب / Telegram ID / Player ID / اسم اللعبة.\n/cancel للإلغاء.")
+    elif data.startswith("adm_orders_search_page:"):
+        if data.endswith(":noop"): return
+        try: orders_page=int(data.split(":",1)[1])
+        except ValueError: orders_page=0
+        await admin_all_orders(query, orders_page, context.user_data.get("admin_orders_search", ""))
     elif data.startswith("adm_orders"):
-        if data.endswith(":noop"):
-            return
+        if data.endswith(":noop"): return
         try: orders_page=int(data.split(":",1)[1]) if ":" in data else 0
         except ValueError: orders_page=0
+        context.user_data.pop("admin_orders_search", None)
         await admin_all_orders(query, orders_page)
 
     elif data == "adm_customers" or data.startswith("adm_customers_page:"):
@@ -7108,7 +7121,10 @@ async def callback_handler(update, context):
     # عرض تفاصيل الطلب
     elif data.startswith("order_view:"):
         try:
-            order_id = int(data.split(":", 1)[1])
+            order_parts = data.split(":")
+            order_id = int(order_parts[1])
+            return_page = int(order_parts[2]) if len(order_parts) > 2 else 0
+            search_mode = bool(context.user_data.get("admin_orders_search"))
         except (ValueError, IndexError):
             await query.message.reply_text(
                 "❌ رقم الطلب غير صالح."
@@ -7122,7 +7138,7 @@ async def callback_handler(update, context):
                 await query.message.reply_text(f"{final_text} — الطلب #{order_id}")
             except Exception:
                 pass
-        await admin_order_details(query, order_id)
+        await admin_order_details(query, order_id, return_page, search_mode)
 
     # فتح لوحة التحكم الخاصة بلعبة أو تطبيق
     elif data.startswith("game_manage:"):
@@ -8768,6 +8784,19 @@ async def text_handler(update, context):
         return
     user_id = update.effective_user.id
     text = (message.text or "").strip()
+
+    if is_admin(user_id) and context.user_data.get("awaiting_admin_order_search"):
+        if text.lower() == "/cancel":
+            context.user_data.pop("awaiting_admin_order_search", None)
+            await message.reply_text("تم إلغاء البحث.")
+            return
+        if not text:
+            await message.reply_text("أرسل كلمة أو رقم للبحث، أو /cancel للإلغاء.")
+            return
+        context.user_data.pop("awaiting_admin_order_search", None)
+        context.user_data["admin_orders_search"] = text[:80]
+        await admin_all_orders(_PrivateStartCallbackQuery(message, update.effective_user, "adm_orders_search_results"), 0, text[:80])
+        return
 
     # Handle the order-completion text flow in the admin's private chat too.
     # The group-only branch above cannot receive private messages, which caused
