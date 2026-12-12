@@ -4385,15 +4385,21 @@ async def admin_choose_manage_game(query, page=0):
 # عرض جميع الطلبات للإدارة
 # =========================
 
-async def admin_all_orders(query, page=0, search_term=None):
+async def admin_all_orders(query, page=0, search_term=None, status_filter=None):
     page=max(0, int(page or 0)); per_page=12
     search_term = (search_term or "").strip()
-    where = ""
+    status_filter = status_filter or "all"
+    context = getattr(query, "_context", None)
+    where_parts = []
     params = []
     if search_term:
-        where = "WHERE (CAST(o.id AS TEXT) LIKE ? OR CAST(o.user_id AS TEXT) LIKE ? OR COALESCE(o.player_id,'') LIKE ? OR COALESCE(g.name,'') LIKE ? OR COALESCE(f.name,'') LIKE ?)"
+        where_parts.append("(CAST(o.id AS TEXT) LIKE ? OR CAST(o.user_id AS TEXT) LIKE ? OR COALESCE(o.player_id,'') LIKE ? OR COALESCE(g.name,'') LIKE ? OR COALESCE(f.name,'') LIKE ?)")
         like = f"%{search_term}%"
-        params = [like, like, like, like, like]
+        params.extend([like, like, like, like, like])
+    if status_filter in ("pending", "processing", "completed", "rejected"):
+        where_parts.append("o.status = ?")
+        params.append(status_filter)
+    where = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
     with db() as conn:
         total_orders = int(conn.execute(
             f"SELECT COUNT(*) FROM orders o LEFT JOIN games g ON g.id=o.game_id LEFT JOIN offers f ON f.id=o.offer_id {where}", params
@@ -4420,7 +4426,7 @@ async def admin_all_orders(query, page=0, search_term=None):
     if not orders:
         msg = "🔎 ما لقيتش طلبات تطابق البحث." if search_term else "📦 ما كاين حتى طلب في المتجر حاليا."
         buttons = [[InlineKeyboardButton("🔎 بحث جديد", callback_data="adm_orders_search")],
-                   [InlineKeyboardButton("📋 كل الطلبات", callback_data="adm_orders:0")],
+                   [InlineKeyboardButton("📋 كل الطلبات", callback_data="adm_orders_filter:all:0")],
                    [InlineKeyboardButton("🔙 رجوع", callback_data="adm_home")]]
         await edit_query_message(query, msg, reply_markup=InlineKeyboardMarkup(buttons))
         return
@@ -4438,12 +4444,14 @@ async def admin_all_orders(query, page=0, search_term=None):
     nav.append(InlineKeyboardButton(f"{page+1}/{max(1,pages)}", callback_data=f"{page_prefix}:noop"))
     if page+1<pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"{page_prefix}:{page+1}"))
     buttons.append(nav)
+    filter_names = {"all":"الكل", "pending":"قيد المراجعة", "processing":"قيد التنفيذ", "completed":"المكتملة", "rejected":"الملغاة"}
+    buttons.append([InlineKeyboardButton(f"📂 الحالة: {filter_names.get(status_filter, 'الكل')}", callback_data="adm_orders_filter_menu")])
     buttons.append([InlineKeyboardButton("🔎 بحث", callback_data="adm_orders_search"),
-                    InlineKeyboardButton("🔄 تحديث", callback_data=f"{page_prefix}:{page}")])
+                    InlineKeyboardButton("🔄 تحديث", callback_data=f"adm_orders_back:{page}")])
     buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data="adm_home")])
     title = f"📋 نتائج البحث عن: {search_term}" if search_term else "📋 طلبات المتجر"
     await edit_query_message(query,
-        f"{title} — {total_orders} طلب\n\nاختار طلب باش تشوف التفاصيل وتبدل حالته.",
+        f"{title} — {total_orders} طلب\n📌 التصفية: {filter_names.get(status_filter, 'الكل')}\n\nاختار طلب باش تشوف التفاصيل وتبدل حالته.",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
@@ -4507,7 +4515,7 @@ async def admin_order_details(query, order_id, return_page=0, search_mode=False)
         [
             InlineKeyboardButton(
                 "🔙 جميع الطلبات",
-                callback_data=(f"adm_orders_search_page:{return_page}" if search_mode else f"adm_orders:{return_page}"),
+                callback_data=f"adm_orders_back:{return_page}",
             )
         ],
     ]
@@ -6754,6 +6762,32 @@ async def callback_handler(update, context):
             reply_markup=ReplyKeyboardMarkup(ADMIN_PANEL_MENU, resize_keyboard=True),
         )
 
+    # عرض الطلبات والتصفية حسب الحالة
+    elif data == "adm_orders_filter_menu":
+        buttons = [
+            [InlineKeyboardButton("📋 كل الطلبات", callback_data="adm_orders_filter:all:0")],
+            [InlineKeyboardButton("⏳ قيد المراجعة", callback_data="adm_orders_filter:pending:0"), InlineKeyboardButton("🔄 قيد التنفيذ", callback_data="adm_orders_filter:processing:0")],
+            [InlineKeyboardButton("✅ المكتملة فقط", callback_data="adm_orders_filter:completed:0"), InlineKeyboardButton("❌ الملغاة فقط", callback_data="adm_orders_filter:rejected:0")],
+            [InlineKeyboardButton("🔙 رجوع للطلبات", callback_data="adm_orders_back:0")],
+        ]
+        await edit_query_message(query, "📂 اختار حالة الطلبات اللي تحب تظهرلك:", reply_markup=InlineKeyboardMarkup(buttons))
+    elif data.startswith("adm_orders_filter:"):
+        try:
+            _, selected_filter, selected_page = data.split(":", 2)
+            selected_page = int(selected_page)
+        except (ValueError, TypeError):
+            selected_filter, selected_page = "all", 0
+        if selected_filter not in ("all", "pending", "processing", "completed", "rejected"):
+            selected_filter = "all"
+        context.user_data["admin_orders_filter"] = selected_filter
+        context.user_data["admin_orders_page"] = selected_page
+        await admin_all_orders(query, selected_page, context.user_data.get("admin_orders_search", ""), selected_filter)
+    elif data.startswith("adm_orders_back:"):
+        try: selected_page = int(data.split(":", 1)[1])
+        except ValueError: selected_page = 0
+        context.user_data["admin_orders_page"] = selected_page
+        await admin_all_orders(query, selected_page, context.user_data.get("admin_orders_search", ""), context.user_data.get("admin_orders_filter", "all"))
+
     # عرض الطلبات
     elif data == "adm_orders_search":
         context.user_data["awaiting_admin_order_search"] = True
@@ -6762,13 +6796,14 @@ async def callback_handler(update, context):
         if data.endswith(":noop"): return
         try: orders_page=int(data.split(":",1)[1])
         except ValueError: orders_page=0
-        await admin_all_orders(query, orders_page, context.user_data.get("admin_orders_search", ""))
+        await admin_all_orders(query, orders_page, context.user_data.get("admin_orders_search", ""), context.user_data.get("admin_orders_filter", "all"))
     elif data.startswith("adm_orders"):
         if data.endswith(":noop"): return
         try: orders_page=int(data.split(":",1)[1]) if ":" in data else 0
         except ValueError: orders_page=0
         context.user_data.pop("admin_orders_search", None)
-        await admin_all_orders(query, orders_page)
+        context.user_data["admin_orders_filter"] = "all"
+        await admin_all_orders(query, orders_page, None, "all")
 
     elif data == "adm_customers" or data.startswith("adm_customers_page:"):
         try: page = int(data.split(":",1)[1]) if ":" in data and not data.endswith(":noop") else 0
@@ -8795,7 +8830,7 @@ async def text_handler(update, context):
             return
         context.user_data.pop("awaiting_admin_order_search", None)
         context.user_data["admin_orders_search"] = text[:80]
-        await admin_all_orders(_PrivateStartCallbackQuery(message, update.effective_user, "adm_orders_search_results"), 0, text[:80])
+        await admin_all_orders(_PrivateStartCallbackQuery(message, update.effective_user, "adm_orders_search_results"), 0, text[:80], context.user_data.get("admin_orders_filter", "all"))
         return
 
     # Handle the order-completion text flow in the admin's private chat too.
