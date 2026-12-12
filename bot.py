@@ -798,7 +798,10 @@ async def dispatch_order_to_group(context, order_id, user, draft, player_id, pay
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("📥 استلام الطلب", callback_data=f"order_claim:{order_id}")]])
     else:
         keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📥 استلام الطلب", callback_data=f"order_claim:{order_id}")],
             [InlineKeyboardButton("🔎 مراجعة الطلب", callback_data=f"order_review:{order_id}")],
+            [InlineKeyboardButton("🔐 طلب رمز التحقق", callback_data=f"order_auth_request:{order_id}:otp"),
+             InlineKeyboardButton("📲 طلب موافقة الدخول", callback_data=f"order_auth_request:{order_id}:approval")],
             [InlineKeyboardButton("✅ إتمام الطلب", callback_data=f"order_finish:{order_id}"),
              InlineKeyboardButton("❌ إلغاء الطلب", callback_data=f"order_cancel:{order_id}")],
         ])
@@ -819,13 +822,18 @@ async def dispatch_order_to_group(context, order_id, user, draft, player_id, pay
         # The group keyboard is visible to everyone, so send the detach control privately to the owner only.
         if is_work_group and ADMIN_ID and str(group_id) != str(ADMIN_ID):
             try:
-                await context.bot.send_message(
-                    chat_id=int(ADMIN_ID),
-                    text=f"🔌 التحكم في استقبال الطلبات\n🎮 اللعبة: {draft.get('game_name', 'غير محددة')}\n🧾 الطلب: #{order_id}",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔌 عزل الطلبات عن المجموعة", callback_data=("order_detach:all" if get_setting("order_group_all", "").strip() == str(group_id) else f"order_detach:{game_id}"))]])
-                )
+                admin_keyboard = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📥 استلام الطلب", callback_data=f"order_claim:{order_id}")],
+                    [InlineKeyboardButton("🔎 مراجعة الطلب", callback_data=f"order_review:{order_id}")],
+                    [InlineKeyboardButton("🔐 طلب رمز التحقق", callback_data=f"order_auth_request:{order_id}:otp"),
+                     InlineKeyboardButton("📲 طلب موافقة الدخول", callback_data=f"order_auth_request:{order_id}:approval")],
+                    [InlineKeyboardButton("✅ إتمام الطلب", callback_data=f"order_finish:{order_id}"),
+                     InlineKeyboardButton("❌ إلغاء الطلب", callback_data=f"order_cancel:{order_id}")],
+                    [InlineKeyboardButton("🔌 عزل الطلبات عن المجموعة", callback_data=("order_detach:all" if get_setting("order_group_all", "").strip() == str(group_id) else f"order_detach:{game_id}"))],
+                ])
+                await context.bot.send_message(chat_id=int(ADMIN_ID), text=caption, reply_markup=admin_keyboard)
             except Exception:
-                logger.exception("Could not send owner-only detach button for game %s", game_id)
+                logger.exception("Could not send private admin order card for order %s", order_id)
     except Exception:
         logger.exception("Failed dispatching order %s to group %s", order_id, group_id)
 
@@ -1665,6 +1673,13 @@ def init_db():
             offer_name TEXT NOT NULL DEFAULT '',
             quantity INTEGER NOT NULL DEFAULT 1,
             unit_price INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS order_verification_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            customer_id INTEGER NOT NULL,
+            event_type TEXT NOT NULL DEFAULT 'otp_requested',
+            created_at TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -4463,6 +4478,7 @@ async def admin_order_details(query, order_id):
     )
 
     buttons = [
+        [InlineKeyboardButton("📥 استلام الطلب", callback_data=f"order_claim:{order_id}")],
         [
             InlineKeyboardButton(
                 "🔄 قيد التنفيذ",
@@ -4472,6 +4488,10 @@ async def admin_order_details(query, order_id):
                 "✅ مكتمل",
                 callback_data=f"status:{order_id}:completed",
             ),
+        ],
+        [
+            InlineKeyboardButton("🔐 طلب رمز التحقق", callback_data=f"order_auth_request:{order_id}:otp"),
+            InlineKeyboardButton("📲 طلب موافقة الدخول", callback_data=f"order_auth_request:{order_id}:approval"),
         ],
         [
             InlineKeyboardButton(
@@ -5165,7 +5185,7 @@ async def callback_handler(update, context):
 
     # Block all customer navigation while the store is closed.
     # Check before acknowledging the callback so the alert is shown reliably.
-    if not is_admin(user_id) and not store_is_open():
+    if not is_admin(user_id) and not store_is_open() and not data.startswith(("order_auth_request:", "customer_order_otp:", "customer_order_approved:")):
         await query.answer(store_closed_notice(), show_alert=True)
         return
     # Defer acknowledgement for work-group order actions: their handlers answer
@@ -5174,7 +5194,8 @@ async def callback_handler(update, context):
     group_order_callbacks = ("order_claim:", "order_release:", "order_cancel:", "order_finish:",
                             "order_receipt:", "order_finish_now:", "order_finish_with_receipt:")
     defer_ack = query.message.chat.type in ("group", "supergroup") and data.startswith(group_order_callbacks)
-    if not defer_ack and not data.startswith(("coupon_", "cart_coupon_", "offer_coupon_")):
+    verification_callbacks = ("order_auth_request:", "customer_order_otp:", "customer_order_approved:")
+    if not defer_ack and not data.startswith(("coupon_", "cart_coupon_", "offer_coupon_")) and not data.startswith(verification_callbacks):
         await query.answer()
 
     if data.startswith("cart_add:"):
@@ -5259,6 +5280,87 @@ async def callback_handler(update, context):
         draft = {"game_id": test_game_id, "game_name": game["name"], "offer_name": "طلب تجريبي", "platform": "تجريبي"}
         await dispatch_order_to_group(context, test_order_id, demo_user, draft, "طلب تجريبي - لا تشحن", "طلب تجريبي (بدون دفع)", 0, 0)
         await edit_query_message(query, f"🧪 تم إنشاء الطلب التجريبي #{test_order_id} للعبة {game['name']}، بلا خصم رصيد وبلا شحن حقيقي.")
+        return
+
+    # Order-scoped verification: each request creates a fresh customer prompt;
+    # the customer may submit multiple codes for the same order.
+    if data.startswith("order_auth_request:"):
+        try:
+            _, raw_order_id, auth_kind = data.split(":", 2)
+            auth_order_id = int(raw_order_id)
+        except (ValueError, IndexError):
+            await query.answer("طلب تحقق غير صالح.", show_alert=True); return
+        if auth_kind not in ("otp", "approval"):
+            await query.answer("نوع التحقق غير صالح.", show_alert=True); return
+        chat_type = query.message.chat.type
+        with db() as conn:
+            auth_order = conn.execute("SELECT user_id,status,claimed_by,game_id FROM orders WHERE id=?", (auth_order_id,)).fetchone()
+        if not auth_order or auth_order["status"] in ("completed", "rejected"):
+            await query.answer("الطلب غير موجود أو مغلق.", show_alert=True); return
+        permitted = is_admin(user_id) if chat_type == "private" else (chat_type in ("group", "supergroup") and (is_admin(user_id) or int(auth_order["claimed_by"] or 0) == user_id))
+        if not permitted:
+            await query.answer("هذا الإجراء متاح للإدارة أو مستلم الطلب فقط.", show_alert=True); return
+        customer_id = int(auth_order["user_id"])
+        if auth_kind == "otp":
+            prompt = (f"🔐 نحتاج رمز تحقق لإكمال طلبك #{auth_order_id} في SERADJ STORE.\n\n"
+                      "اضغط الزر وأرسل رمز التحقق هنا في محادثة البوت. إذا وصلك رمز آخر للبريد أو الهاتف، اضغط الزر مجددًا لإرساله.\n"
+                      "⚠️ أرسل رمز التحقق الخاص بالخدمة فقط، ولا ترسل كلمة مرورك أو رموز الدفع والمحفظة.")
+            customer_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔐 إرسال رمز التحقق", callback_data=f"customer_order_otp:{auth_order_id}")]])
+            event_type = "otp_requested"
+        else:
+            prompt = (f"📲 نحتاج موافقتك على تسجيل الدخول لإكمال طلبك #{auth_order_id}.\n\n"
+                      "افتح التطبيق أو الجهاز الذي وصلك إليه طلب تسجيل الدخول، وافق عليه، ثم اضغط الزر أدناه لإبلاغ الإدارة.")
+            customer_markup = InlineKeyboardMarkup([[InlineKeyboardButton("✅ تمت الموافقة على الدخول", callback_data=f"customer_order_approved:{auth_order_id}")]])
+            event_type = "approval_requested"
+        try:
+            await context.bot.send_message(chat_id=customer_id, text=prompt, reply_markup=customer_markup)
+        except Exception:
+            await query.answer("تعذر مراسلة الزبون. تأكد أنه بدأ البوت.", show_alert=True); return
+        with db() as conn:
+            conn.execute("INSERT INTO order_verification_events(order_id,customer_id,event_type,created_at) VALUES(?,?,?,?)", (auth_order_id,customer_id,event_type,now_text()))
+        # Mirror the request to the configured order group and owner's private chat.
+        group_id = get_setting("order_group_all", "").strip() or get_setting(f"order_group_{int(auth_order['game_id'] or 0)}", "").strip()
+        notice = (f"🔐 طلب تحقق للطلب #{auth_order_id}\n👤 الزبون: {customer_id}\n"
+                  + ("النوع: رمز تحقق (OTP)." if auth_kind == "otp" else "النوع: موافقة تسجيل الدخول."))
+        destinations = set()
+        if group_id and str(group_id) != str(query.message.chat_id): destinations.add(group_id)
+        if ADMIN_ID and str(ADMIN_ID) != str(query.message.chat_id): destinations.add(str(ADMIN_ID))
+        for dest in destinations:
+            try: await context.bot.send_message(chat_id=int(dest), text=notice)
+            except Exception: logger.exception("Could not mirror order verification request")
+        await query.answer("تم إرسال طلب التحقق للزبون.", show_alert=True)
+        return
+
+    if data.startswith("customer_order_otp:"):
+        try: otp_order_id = int(data.split(":",1)[1])
+        except (ValueError,IndexError): await query.answer("طلب غير صالح.",show_alert=True); return
+        with db() as conn:
+            otp_order = conn.execute("SELECT user_id,status FROM orders WHERE id=?",(otp_order_id,)).fetchone()
+        if not otp_order or int(otp_order["user_id"]) != user_id or otp_order["status"] in ("completed","rejected"):
+            await query.answer("هذا الطلب غير متاح.",show_alert=True); return
+        context.user_data["awaiting_order_otp"] = otp_order_id
+        await query.message.reply_text(f"أرسل رمز التحقق الخاص بالطلب #{otp_order_id} الآن.\nلإرسال رمز إضافي، اضغط زر إرسال رمز التحقق مرة أخرى.\nللإلغاء أرسل /cancel.")
+        await query.answer("بانتظار رمز التحقق.")
+        return
+
+    if data.startswith("customer_order_approved:"):
+        try: approved_order_id = int(data.split(":",1)[1])
+        except (ValueError,IndexError): await query.answer("طلب غير صالح.",show_alert=True); return
+        with db() as conn:
+            approved_order = conn.execute("SELECT user_id,game_id,status FROM orders WHERE id=?",(approved_order_id,)).fetchone()
+            if approved_order and int(approved_order["user_id"]) == user_id and approved_order["status"] not in ("completed", "rejected"):
+                conn.execute("INSERT INTO order_verification_events(order_id,customer_id,event_type,created_at) VALUES(?,?,?,?)",(approved_order_id,user_id,"customer_approved",now_text()))
+        if not approved_order or int(approved_order["user_id"]) != user_id or approved_order["status"] in ("completed", "rejected"):
+            await query.answer("هذا الطلب لا يخص حسابك أو أنه مغلق.",show_alert=True); return
+        approval_notice=f"✅ الزبون أكد الموافقة على تسجيل الدخول للطلب #{approved_order_id}."
+        group_id=get_setting("order_group_all","").strip() or get_setting(f"order_group_{int(approved_order['game_id'] or 0)}","").strip()
+        for dest in {str(ADMIN_ID)} | ({group_id} if group_id else set()):
+            if not dest or dest == str(query.message.chat_id): continue
+            try: await context.bot.send_message(chat_id=int(dest),text=approval_notice)
+            except Exception: logger.exception("Could not notify staff about customer login approval")
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text("✅ وصل تأكيدك إلى الإدارة. شكرًا لك.")
+        await query.answer("تم إشعار الإدارة.")
         return
 
     # Receipt is optional in private admin chat. In work groups, the claimant
@@ -5451,7 +5553,7 @@ async def callback_handler(update, context):
                 await context.bot.send_message(
                     chat_id=review["user_id"],
                     text=(f"👀 تم استلام طلبك #{review_id} من إدارة SERADJ STORE، "
-                          f"وهو الآن قيد المراجعة والتحقق بواسطة {query.from_user.full_name}.\n\n"
+                          "وهو الآن قيد المراجعة والتحقق بواسطة الإدارة.\n\n"
                           "سنرسل لك إشعاراً عند اكتمال الطلب أو إذا احتجنا معلومات إضافية. ❤️"),
                 )
             except Exception:
@@ -5790,8 +5892,9 @@ async def callback_handler(update, context):
         try: order_id = int(data.split(":", 1)[1])
         except (ValueError, IndexError):
             await query.answer("طلب غير صالح.", show_alert=True); return
-        if query.message.chat.type not in ("group", "supergroup"):
-            await query.answer("استلام الطلب متاح من قروب العمل فقط.", show_alert=True); return
+        is_private_admin = query.message.chat.type == "private" and is_admin(user_id)
+        if query.message.chat.type not in ("group", "supergroup") and not is_private_admin:
+            await query.answer("استلام الطلب متاح للإدارة من الخاص أو لفريق العمل من القروب.", show_alert=True); return
         with db() as conn:
             row = conn.execute("SELECT claimed_by, status, game_id, user_id FROM orders WHERE id=?", (order_id,)).fetchone()
             if not row:
@@ -5810,21 +5913,24 @@ async def callback_handler(update, context):
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ إتمام الطلب", callback_data=f"order_finish:{order_id}"),
              InlineKeyboardButton("❌ إلغاء الطلب", callback_data=f"order_cancel:{order_id}")],
+            [InlineKeyboardButton("🔐 طلب رمز التحقق", callback_data=f"order_auth_request:{order_id}:otp"),
+             InlineKeyboardButton("📲 طلب موافقة الدخول", callback_data=f"order_auth_request:{order_id}:approval")],
             [InlineKeyboardButton("📝 إتمام برسالة نصية", callback_data=f"order_finish_text:{order_id}")],
             [InlineKeyboardButton("📷 إرسال وصل الشحن (للمساعدين)", callback_data=f"order_receipt:{order_id}")],
             [InlineKeyboardButton("🔄 تنازل عن الطلب", callback_data=f"order_release:{order_id}")],
         ])
         try: await query.edit_message_reply_markup(reply_markup=keyboard)
         except Exception: pass
-        await query.answer("تم استلام الطلب باسمك!")
-        await query.message.reply_text(f"📥 الطلب #{order_id} استلمه: {query.from_user.full_name}")
+        try: await query.answer("تم استلام الطلب.")
+        except Exception: pass
+        await query.message.reply_text(f"📥 الطلب #{order_id} استلمته الإدارة.")
         # The claim operation moves the order from pending to processing.
         # Send a customer-facing review notice once, at this transition.
         if row["status"] == "pending":
             try:
                 await context.bot.send_message(
                     chat_id=row["user_id"],
-                    text=(f"📥 تم استلام طلبك #{order_id} من المساعد {query.from_user.full_name} في فريق SERADJ STORE، "
+                    text=(f"📥 تم استلام طلبك #{order_id} من إدارة SERADJ STORE، "
                           "وهو الآن قيد المراجعة والتحقق.\n\n"
                           "سنرسل لك إشعاراً عند اكتمال الطلب أو إذا احتجنا معلومات إضافية. ❤️"),
                 )
@@ -7474,6 +7580,14 @@ async def callback_handler(update, context):
                 return
 
             customer_id = order["user_id"]
+            if order["status"] == new_status:
+                try: await query.answer("هذه الحالة مطبقة بالفعل؛ لم يتم تكرار أي عملية.", show_alert=True)
+                except Exception: pass
+                return
+            if order["status"] in ("completed", "rejected"):
+                try: await query.answer("الطلب مغلق نهائيًا ولا يمكن تغيير حالته مرة أخرى.", show_alert=True)
+                except Exception: pass
+                return
             # Rewards are granted only once, on the first transition to completed.
             if new_status == "completed" and order["status"] != "completed" and not int(order["points_awarded"] or 0):
                 amount = max(0.0, float(order["price"] or 0))
@@ -7663,17 +7777,15 @@ async def callback_handler(update, context):
 
         if group_order_terminal_action:
             try:
-                await edit_query_message(query, 
-                    f"{'✅ الطلب مكتمل' if new_status == 'completed' else '❌ الطلب ملغي'} — الطلب #{order_id}"
-                )
+                final_label = "✅ مكتمل" if new_status == "completed" else "❌ ملغي"
+                followup_keyboard = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔎 تفاصيل الطلب", callback_data=f"order_view:{order_id}")],
+                    [InlineKeyboardButton("📨 مراسلة الزبون", callback_data=f"chat_reply:{customer_id}")],
+                ])
+                await query.edit_message_reply_markup(reply_markup=followup_keyboard)
+                await query.message.reply_text(f"{final_label} — الطلب #{order_id}. بقيت أزرار المتابعة متاحة.")
             except Exception:
-                try:
-                    await query.edit_message_reply_markup(reply_markup=None)
-                    await query.message.reply_text(
-                        f"{'✅ الطلب مكتمل' if new_status == 'completed' else '❌ الطلب ملغي'} — الطلب #{order_id}"
-                    )
-                except Exception:
-                    logger.exception("Could not update group order message for order %s", order_id)
+                logger.exception("Could not preserve follow-up controls for order %s", order_id)
         else:
             await admin_order_details(query, order_id)
 
@@ -8573,6 +8685,38 @@ async def flexy_command(update, context):
 async def text_handler(update, context):
     message = update.effective_message
     chat = update.effective_chat
+    if update.effective_user and message and context.user_data.get("awaiting_order_otp"):
+        otp_order_id = int(context.user_data.get("awaiting_order_otp"))
+        otp_value = (message.text or "").strip()
+        if otp_value.lower() == "/cancel":
+            context.user_data.pop("awaiting_order_otp", None)
+            await message.reply_text("تم إلغاء إرسال رمز التحقق.")
+            return
+        if not otp_value or len(otp_value) > 80:
+            await message.reply_text("أرسل رمز التحقق فقط، أو /cancel للإلغاء.")
+            return
+        with db() as conn:
+            otp_order = conn.execute("SELECT user_id,status,game_id FROM orders WHERE id=?", (otp_order_id,)).fetchone()
+        if not otp_order or int(otp_order["user_id"]) != update.effective_user.id or otp_order["status"] in ("completed", "rejected"):
+            context.user_data.pop("awaiting_order_otp", None)
+            await message.reply_text("الطلب غير متاح لإرسال رمز التحقق.")
+            return
+        # Do not persist the code: forward it only to the owner and the configured order team.
+        code_notice = f"🔐 رمز تحقق وارد للطلب #{otp_order_id}\n👤 الزبون: {update.effective_user.id}\n🔑 الرمز: {otp_value}"
+        destinations = set()
+        if ADMIN_ID: destinations.add(str(ADMIN_ID))
+        group_id = get_setting("order_group_all", "").strip() or get_setting(f"order_group_{int(otp_order['game_id'] or 0)}", "").strip()
+        if group_id: destinations.add(group_id)
+        sent = False
+        for dest in destinations:
+            try:
+                await context.bot.send_message(chat_id=int(dest), text=code_notice)
+                sent = True
+            except Exception:
+                logger.exception("Could not deliver verification code for order %s", otp_order_id)
+        context.user_data.pop("awaiting_order_otp", None)
+        await message.reply_text("✅ تم إرسال رمز التحقق إلى الإدارة." if sent else "تعذر إيصال الرمز للإدارة. تواصل مع الدعم.")
+        return
     # Work groups only receive shop orders and shipping receipts. Do not show
     # customer keyboards or answer normal staff conversation with the shop fallback.
     if chat and chat.type in ("group", "supergroup"):
