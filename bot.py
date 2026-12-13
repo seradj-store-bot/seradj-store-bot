@@ -2447,6 +2447,92 @@ async def admin_wallet_ranking(query, currency="DA", page=0):
     await edit_query_message(query, "\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
 
 
+async def admin_person_deposit_history(query, target_id, page=0):
+    """Paginated deposit-request history for a customer, visible to admins only."""
+    page = max(0, int(page or 0))
+    per_page = 8
+    with db() as conn:
+        person = conn.execute("SELECT full_name, username FROM users WHERE user_id=?", (target_id,)).fetchone()
+        total = int(conn.execute("SELECT COUNT(*) FROM wallet_deposits WHERE user_id=?", (target_id,)).fetchone()[0])
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, pages - 1)
+        rows = conn.execute(
+            "SELECT id,amount,amount_usd,currency,payment_method,status,created_at,processed_at "
+            "FROM wallet_deposits WHERE user_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (target_id, per_page, page * per_page),
+        ).fetchall()
+    if not person:
+        await edit_query_message(query, "❌ المشترك غير موجود.")
+        return
+    name = person["full_name"] or ("@" + person["username"] if person["username"] else str(target_id))
+    lines = ["💰 سجل تعبئة المحفظة", f"👤 {name} | ID: {target_id}", f"الصفحة {page+1}/{pages} | إجمالي طلبات التعبئة: {total}", "━━━━━━━━━━━━━━━━━━"]
+    status_names = {"pending": "⏳ قيد المراجعة", "approved": "✅ مقبولة", "accepted": "✅ مقبولة", "rejected": "❌ مرفوضة", "cancelled": "🚫 ملغاة"}
+    if not rows:
+        lines.append("لا توجد طلبات تعبئة لهذا المشترك.")
+    for r in rows:
+        currency = "USD" if str(r["currency"] or "DA").upper() == "USD" else "DA"
+        amount = float(r["amount_usd"] or 0) if currency == "USD" else float(r["amount"] or 0)
+        lines.append(
+            f"\n💳 تعبئة #{r['id']} | {amount:g} {currency}"
+            f"\nطريقة الدفع: {r['payment_method'] or 'غير محددة'}"
+            f"\nالحالة: {status_names.get(str(r['status']).lower(), r['status'] or 'غير معروفة')}"
+            f"\nالتاريخ: {r['created_at'] or '-'}"
+            + (f"\nتاريخ المعالجة: {r['processed_at']}" if r['processed_at'] else "")
+        )
+    buttons = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"admin_deposit_history:{target_id}:{page-1}"))
+    nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data="admin_history_noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"admin_deposit_history:{target_id}:{page+1}"))
+    buttons.append(nav)
+    buttons.append([InlineKeyboardButton("🔙 ملف المشترك", callback_data=f"person_view:{target_id}")])
+    await edit_query_message(query, "\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def admin_person_orders_history(query, target_id, page=0):
+    """Paginated order history for a customer, visible to admins only."""
+    page = max(0, int(page or 0))
+    per_page = 8
+    with db() as conn:
+        person = conn.execute("SELECT full_name, username FROM users WHERE user_id=?", (target_id,)).fetchone()
+        total = int(conn.execute("SELECT COUNT(*) FROM orders WHERE user_id=?", (target_id,)).fetchone()[0])
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, pages - 1)
+        rows = conn.execute(
+            "SELECT o.id,o.price,o.currency,o.status,o.created_at,o.payment_method,o.player_id, "
+            "g.name AS game_name,f.name AS offer_name FROM orders o "
+            "LEFT JOIN games g ON g.id=o.game_id LEFT JOIN offers f ON f.id=o.offer_id "
+            "WHERE o.user_id=? ORDER BY o.id DESC LIMIT ? OFFSET ?",
+            (target_id, per_page, page * per_page),
+        ).fetchall()
+    if not person:
+        await edit_query_message(query, "❌ المشترك غير موجود.")
+        return
+    name = person["full_name"] or ("@" + person["username"] if person["username"] else str(target_id))
+    lines = ["🧾 سجل الطلبات", f"👤 {name} | ID: {target_id}", f"الصفحة {page+1}/{pages} | إجمالي الطلبات: {total}", "━━━━━━━━━━━━━━━━━━"]
+    if not rows:
+        lines.append("لا توجد طلبات لهذا المشترك.")
+    for r in rows:
+        lines.append(
+            f"\n📦 الطلب #{r['id']} | {r['game_name'] or 'خدمة محذوفة'} — {r['offer_name'] or 'عرض محذوف'}"
+            f"\nالمبلغ: {format_order_amount(r['price'], r['currency'])} | الحالة: {status_label(r['status'])}"
+            f"\nالدفع: {r['payment_method'] or 'غير محدد'} | التاريخ: {r['created_at'] or '-'}"
+            + (f"\nPlayer ID: {r['player_id']}" if r['player_id'] else "")
+        )
+    buttons = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"admin_orders_history:{target_id}:{page-1}"))
+    nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data="admin_history_noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"admin_orders_history:{target_id}:{page+1}"))
+    buttons.append(nav)
+    buttons.append([InlineKeyboardButton("🔙 ملف المشترك", callback_data=f"person_view:{target_id}")])
+    await edit_query_message(query, "\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+
+
 async def admin_person_card(query, target_id):
     with db() as conn:
         row = conn.execute("SELECT * FROM users WHERE user_id=?", (target_id,)).fetchone()
@@ -2458,7 +2544,9 @@ async def admin_person_card(query, target_id):
     phone = row["phone_number"] if "phone_number" in row.keys() and row["phone_number"] else "غير مشارك"
     banned = int(row["is_banned"] or 0) if "is_banned" in row.keys() else 0
     buttons = [
-        [InlineKeyboardButton("📜 سجل عمليات المحفظة", callback_data=f"admin_wallet_history:{target_id}")],
+        [InlineKeyboardButton("💰 سجل تعبئة المحفظة", callback_data=f"admin_deposit_history:{target_id}:0")],
+        [InlineKeyboardButton("🧾 سجل الطلبات", callback_data=f"admin_orders_history:{target_id}:0")],
+        [InlineKeyboardButton("📜 سجل حركات المحفظة", callback_data=f"admin_wallet_history:{target_id}")],
         [InlineKeyboardButton("💰 إضافة رصيد DA", callback_data=f"person_balance:{target_id}")],
         [InlineKeyboardButton("✏️ تعديل رصيد DA", callback_data=f"person_balance_edit:{target_id}")],
         [InlineKeyboardButton("💵 إضافة رصيد USD", callback_data=f"person_balance_usd:{target_id}")],
@@ -6317,6 +6405,28 @@ async def callback_handler(update, context):
         context.user_data["admin_step"] = "chat_reply_message"
         context.user_data["chat_target_id"] = target_id
         await query.message.reply_text(f"💬 أرسل ردك للزبون {target_id}.\nأرسل /cancel للإلغاء.")
+        return
+
+    if data == "admin_history_noop":
+        await query.answer()
+        return
+
+    if data.startswith("admin_deposit_history:"):
+        if not is_admin(user_id):
+            await query.answer("للإدارة فقط.", show_alert=True)
+            return
+        _, target, page = data.split(":", 2)
+        await admin_person_deposit_history(query, int(target), int(page))
+        await query.answer()
+        return
+
+    if data.startswith("admin_orders_history:"):
+        if not is_admin(user_id):
+            await query.answer("للإدارة فقط.", show_alert=True)
+            return
+        _, target, page = data.split(":", 2)
+        await admin_person_orders_history(query, int(target), int(page))
+        await query.answer()
         return
 
     if data.startswith("admin_wallet_history:"):
