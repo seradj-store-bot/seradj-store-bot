@@ -819,21 +819,8 @@ async def dispatch_order_to_group(context, order_id, user, draft, player_id, pay
             await context.bot.send_photo(chat_id=int(group_id), photo=photo_ids[0], caption=caption, reply_markup=keyboard)
         else:
             await context.bot.send_message(chat_id=int(group_id), text=caption, reply_markup=keyboard)
-        # The group keyboard is visible to everyone, so send the detach control privately to the owner only.
-        if is_work_group and ADMIN_ID and str(group_id) != str(ADMIN_ID):
-            try:
-                admin_keyboard = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("📥 استلام الطلب", callback_data=f"order_claim:{order_id}")],
-                    [InlineKeyboardButton("🔎 مراجعة الطلب", callback_data=f"order_review:{order_id}")],
-                    [InlineKeyboardButton("🔐 طلب رمز التحقق", callback_data=f"order_auth_request:{order_id}:otp"),
-                     InlineKeyboardButton("📲 طلب موافقة الدخول", callback_data=f"order_auth_request:{order_id}:approval")],
-                    [InlineKeyboardButton("✅ إتمام الطلب", callback_data=f"order_finish:{order_id}"),
-                     InlineKeyboardButton("❌ إلغاء الطلب", callback_data=f"order_cancel:{order_id}")],
-                    [InlineKeyboardButton("🔌 عزل الطلبات عن المجموعة", callback_data=("order_detach:all" if get_setting("order_group_all", "").strip() == str(group_id) else f"order_detach:{game_id}"))],
-                ])
-                await context.bot.send_message(chat_id=int(ADMIN_ID), text=caption, reply_markup=admin_keyboard)
-            except Exception:
-                logger.exception("Could not send private admin order card for order %s", order_id)
+        # When a work group is configured, the order is delivered to that group only.
+        # Do not create a duplicate private admin order card.
     except Exception:
         logger.exception("Failed dispatching order %s to group %s", order_id, group_id)
 
@@ -5292,12 +5279,40 @@ async def callback_handler(update, context):
     # Defer acknowledgement for work-group order actions: their handlers answer
     # only after validating/updating the order. A second answer makes Telegram
     # raise "query is already answered" and interrupts the workflow.
-    group_order_callbacks = ("order_claim:", "order_release:", "order_cancel:", "order_finish:",
-                            "order_receipt:", "order_finish_now:", "order_finish_with_receipt:")
+    group_order_callbacks = ("order_claim:", "order_release:", "order_review:", "order_auth_request:",
+                            "order_cancel:", "order_finish:", "order_finish_text:", "order_finish_back:",
+                            "order_receipt:", "order_finish_now:", "order_finish_with_receipt:", "status:")
     defer_ack = query.message.chat.type in ("group", "supergroup") and data.startswith(group_order_callbacks)
     verification_callbacks = ("order_auth_request:", "customer_order_otp:", "customer_order_approved:")
     if not defer_ack and not data.startswith(("coupon_", "cart_coupon_", "offer_coupon_")) and not data.startswith(verification_callbacks):
         await query.answer()
+
+    # In a work group, only the member who claimed an order may operate it.
+    # Other members are blocked from every order action until the claimant releases it.
+    group_order_action_prefixes = (
+        "order_review:", "order_auth_request:", "order_cancel:", "order_finish:",
+        "order_finish_text:", "order_finish_back:", "order_finish_now:", "order_finish_with_receipt:",
+        "order_receipt:", "status:",
+    )
+    if query.message.chat.type in ("group", "supergroup") and data.startswith(group_order_action_prefixes):
+        try:
+            guarded_order_id = int(data.split(":", 2)[1])
+        except (ValueError, IndexError):
+            await query.answer("رقم الطلب غير صالح.", show_alert=True)
+            return
+        with db() as conn:
+            guarded_order = conn.execute(
+                "SELECT claimed_by, status FROM orders WHERE id=?", (guarded_order_id,)
+            ).fetchone()
+        if not guarded_order:
+            await query.answer("الطلب غير موجود.", show_alert=True)
+            return
+        if int(guarded_order["claimed_by"] or 0) != user_id:
+            await query.answer(
+                "🔒 هذا الطلب مستلم من عضو آخر. لا يمكنك تنفيذ أي إجراء حتى يتنازل عنه.",
+                show_alert=True,
+            )
+            return
 
     if data.startswith("cart_add:"):
         try:
