@@ -5421,7 +5421,7 @@ async def callback_handler(update, context):
                 [InlineKeyboardButton("🎬 إضافة / تغيير الفيديو", callback_data=f"qrcard:addvideo:{cid}")],
                 [InlineKeyboardButton("🎫 تخصيص أكواد لزبون + QR خاص", callback_data=f"qrcard:assign:{cid}")],
                 [InlineKeyboardButton("📋 الأكواد المتاحة", callback_data=f"qrcard:codes:{cid}")],
-                [InlineKeyboardButton("🗂️ سجل كل أكواد QR", callback_data=f"qrcard:allcodes:{cid}:0")],
+                [InlineKeyboardButton("🔗 سجل كل روابط QR", callback_data=f"qrcard:allurls:{cid}:0")],
                 [InlineKeyboardButton("🗑️ حذف كود من المخزون", callback_data=f"qrcard:delete:{cid}")],
                 [InlineKeyboardButton("🗑️ حذف كل الأكواد المتاحة", callback_data=f"qrcard:deleteall:{cid}")],
                 [InlineKeyboardButton("⛔ إلغاء QR مخصص", callback_data=f"qrcard:revoke:{cid}")],
@@ -5457,6 +5457,42 @@ async def callback_handler(update, context):
         if action == "revokeone" and len(parts) == 3:
             with db() as conn: conn.execute("UPDATE qr_card_assignments SET status='revoked',revoked_at=? WHERE id=? AND status='active'",(now_text(),int(parts[2])))
             await query.answer("تم إبطال الرابط.",show_alert=True); return
+        if action == "allurls" and len(parts) == 4:
+            cid, page = int(parts[2]), max(0, int(parts[3]))
+            page_size = 8
+            with db() as conn:
+                total = int(conn.execute("SELECT COUNT(*) FROM qr_card_assignments WHERE card_id=?", (cid,)).fetchone()[0])
+                rows = conn.execute("""
+                    SELECT a.id, a.user_id, a.token, a.status, a.assigned_at, a.revoked_at,
+                           card.title, card.duration, card.capacity
+                    FROM qr_card_assignments a
+                    JOIN qr_cards card ON card.id=a.card_id
+                    WHERE a.card_id=?
+                    ORDER BY a.id DESC LIMIT ? OFFSET ?
+                """, (cid, page_size, page * page_size)).fetchall()
+            lines = [f"🔗 سجل روابط QR — صفحة {page+1} | الإجمالي: {total}", ""]
+            kb = []
+            for r in rows:
+                status = "🟢 نشط" if r['status'] == 'active' else "⛔ ملغى"
+                url = PUBLIC_BASE_URL.rstrip('/') + '/qr/' + r['token'] if PUBLIC_BASE_URL else ''
+                lines.append(
+                    f"#{r['id']} | {status}\n"
+                    f"العرض: {r['title']} — {r['duration']} ({r['capacity']})\n"
+                    f"المشترك: {r['user_id']}\n"
+                    f"تاريخ التخصيص: {r['assigned_at'] or 'غير مسجل'}"
+                    + (f"\nتاريخ الإلغاء: {r['revoked_at']}" if r['revoked_at'] else '')
+                    + (f"\nالرابط: {url}" if url else "\n⚠️ رابط الموقع غير مضبوط")
+                )
+                if url:
+                    kb.append([InlineKeyboardButton(f"📋 نسخ/فتح رابط #{r['id']}", url=url)])
+            nav = []
+            if page > 0: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"qrcard:allurls:{cid}:{page-1}"))
+            if (page + 1) * page_size < total: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"qrcard:allurls:{cid}:{page+1}"))
+            if nav: kb.append(nav)
+            kb.append([InlineKeyboardButton("رجوع للبطاقة", callback_data=f"qrcard:manage:{cid}")])
+            await query.answer()
+            await edit_query_message(query, "\n\n".join(lines), reply_markup=InlineKeyboardMarkup(kb))
+            return
         if action == "allcodes" and len(parts) == 4:
             cid, page = int(parts[2]), max(0, int(parts[3]))
             page_size = 8
@@ -12089,6 +12125,11 @@ def main():
         raise RuntimeError(
             "❌ ADMIN_ID غير موجود في إعدادات السيرفر."
         )
+
+    # ابدأ خادم صفحات QR مبكراً حتى يفتح FadeHost المنفذ PORT
+    # قبل انتظار اتصال Telegram أو بدء polling.
+    # post_init يستدعيه أيضاً، لكن الدالة تمنع تشغيل نسخة ثانية.
+    start_qr_web_server()
 
     # إنشاء قاعدة البيانات وتجهيزها
     init_db()
