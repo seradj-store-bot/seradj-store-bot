@@ -668,24 +668,26 @@ QR_POSTER_BACKGROUNDS = {
 }
 
 def _qr_card_page(token):
-    # Opaque token resolves to exactly one assigned code; stock is never public.
     with db() as conn:
-        row = conn.execute("""
-            SELECT a.status, c.code, card.title, card.duration, card.capacity, card.video_path
-            FROM qr_card_assignments a JOIN qr_card_codes c ON c.id=a.code_id
-            JOIN qr_cards card ON card.id=a.card_id
-            WHERE a.token=? AND a.status='active' AND card.active=1 LIMIT 1
-        """, (token,)).fetchone()
-    if not row: return None
-    title=html.escape(row['title'] or 'Snapchat+')
-    duration=html.escape(row['duration'] or '')
-    capacity=html.escape(row['capacity'] or '')
-    code=html.escape(row['code'] or '')
-    video=''
-    video_path=row['video_path'] or ''
+        row = conn.execute("SELECT a.id AS assignment_id, card.title, card.duration, card.capacity, card.video_path FROM qr_card_assignments a JOIN qr_cards card ON card.id=a.card_id WHERE a.token=? AND a.status='active' AND card.active=1 LIMIT 1", (token,)).fetchone()
+        if not row:
+            return None
+        codes = conn.execute("SELECT c.code FROM qr_card_assignment_codes ac JOIN qr_card_codes c ON c.id=ac.code_id WHERE ac.assignment_id=? ORDER BY ac.position, ac.code_id", (row["assignment_id"],)).fetchall()
+    if not codes:
+        return None
+    title=html.escape(row["title"] or "Snapchat+")
+    duration=html.escape(row["duration"] or "")
+    capacity=html.escape(row["capacity"] or "")
+    code_blocks=[]
+    for i, item in enumerate(codes, 1):
+        safe_code=html.escape(item["code"] or "")
+        code_blocks.append(f'<div class="code"><span id="activation-code-{i}">{safe_code}</span><button onclick="copyCode({i})">نسخ الكود {i}</button></div>')
+    codes_html="".join(code_blocks)
+    video=""
+    video_path=row["video_path"] or ""
     if video_path and os.path.isfile(video_path):
         video='<section><h2>🎬 فيديو البطاقة</h2><video controls playsinline style="width:100%"><source src="/qr-media/'+html.escape(os.path.basename(video_path))+'" type="video/mp4"></video></section>'
-    return f'''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>SERADJ STORE | {title}</title><style>*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;background:radial-gradient(ellipse at top,#60420a,#080705 70%);color:white;font-family:Arial,Tahoma;padding:18px;display:flex;align-items:center;justify-content:center}}main{{width:min(100%,620px);background:linear-gradient(145deg,#17130b,#050505);border:2px solid #d6a817;border-radius:26px;padding:24px;box-shadow:0 0 26px #e3ae1b55}}.brand{{color:#ffd52a;text-align:center;font-weight:900;letter-spacing:2px}}h1{{text-align:center}}.sub{{text-align:center;color:#f4d56b}}.details{{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:22px 0}}.item{{background:#211a0b;border:1px solid #d4a51d;border-radius:16px;padding:18px 8px;text-align:center}}small{{display:block;color:#f3d66f;margin-bottom:8px}}.code{{display:flex;gap:10px;align-items:center;background:#090806;border:1px solid #9b761e;border-radius:13px;padding:14px;margin:10px 0}}.code span{{direction:ltr;overflow-wrap:anywhere;flex:1;font-weight:bold;font-size:18px;text-align:center;user-select:all}}button{{border:1px solid #f4d15a;border-radius:10px;background:linear-gradient(135deg,#f6d34b,#a97808);color:#171006;padding:11px 14px;font-weight:900}}footer{{text-align:center;color:#c5a64b;font-size:12px;margin-top:25px}}video{{border-radius:14px;margin-top:8px}}@media(max-width:390px){{.code{{flex-direction:column}}button{{width:100%}}}}</style></head><body><main><div class="brand">SERADJ STORE</div><h1>{title}</h1><div class="sub">✨ اشتراك مميز بمزايا أكثر ✨</div><div class="details"><div class="item"><small>📅 مدة الاشتراك</small><b>{duration}</b></div><div class="item"><small>💾 السعة</small><b>{capacity}</b></div></div>{video}<section><h2>🔐 كود التفعيل الخاص بك</h2><div class="code"><span id="activation-code">{code}</span><button onclick="copyCode()">نسخ الكود</button></div></section><footer>Snapchat+ · بطاقة رقمية من SERADJ STORE</footer></main><script>function copyCode(){{const t=document.getElementById('activation-code').innerText,b=document.querySelector('button');const done=()=>{{b.innerText='تم النسخ ✓';setTimeout(()=>b.innerText='نسخ الكود',1800)}};if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(t).then(done).catch(()=>fallback(t,b));else fallback(t,b)}}function fallback(t,b){{const x=document.createElement('textarea');x.value=t;x.style.position='fixed';x.style.opacity='0';document.body.appendChild(x);x.select();try{{document.execCommand('copy');b.innerText='تم النسخ ✓'}}catch(e){{b.innerText='حدد الكود وانسخه'}}x.remove()}}</script></body></html>'''
+    return f'''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>SERADJ STORE | {title}</title><style>*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;background:radial-gradient(ellipse at top,#60420a,#080705 70%);color:white;font-family:Arial,Tahoma;padding:18px;display:flex;align-items:center;justify-content:center}}main{{width:min(100%,620px);background:linear-gradient(145deg,#17130b,#050505);border:2px solid #d6a817;border-radius:26px;padding:24px;box-shadow:0 0 26px #e3ae1b55}}.brand{{color:#ffd52a;text-align:center;font-weight:900;letter-spacing:2px}}h1{{text-align:center}}.sub{{text-align:center;color:#f4d56b}}.details{{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:22px 0}}.item{{background:#211a0b;border:1px solid #d4a51d;border-radius:16px;padding:18px 8px;text-align:center}}small{{display:block;color:#f3d66f;margin-bottom:8px}}.code{{display:flex;gap:10px;align-items:center;background:#090806;border:1px solid #9b761e;border-radius:13px;padding:14px;margin:10px 0}}.code span{{direction:ltr;overflow-wrap:anywhere;flex:1;font-weight:bold;font-size:18px;text-align:center;user-select:all}}button{{border:1px solid #f4d15a;border-radius:10px;background:linear-gradient(135deg,#f6d34b,#a97808);color:#171006;padding:11px 14px;font-weight:900}}footer{{text-align:center;color:#c5a64b;font-size:12px;margin-top:25px}}video{{border-radius:14px;margin-top:8px}}@media(max-width:390px){{.code{{flex-direction:column}}button{{width:100%}}}}</style></head><body><main><div class="brand">SERADJ STORE</div><h1>{title}</h1><div class="sub">✨ اشتراك مميز بمزايا أكثر ✨</div><div class="details"><div class="item"><small>📅 مدة الاشتراك</small><b>{duration}</b></div><div class="item"><small>💾 السعة</small><b>{capacity}</b></div></div>{video}<section><h2>🔐 أكواد التفعيل الخاصة بك ({len(codes)})</h2>{codes_html}</section><footer>Snapchat+ · بطاقة رقمية من SERADJ STORE</footer></main><script>function copyCode(n){{const t=document.getElementById('activation-code-'+n).innerText,b=document.querySelectorAll('button')[n-1];const done=()=>{{b.innerText='تم النسخ ✓';setTimeout(()=>b.innerText='نسخ الكود '+n,1800)}};if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(t).then(done).catch(()=>fallback(t,b));else fallback(t,b)}}function fallback(t,b){{const x=document.createElement('textarea');x.value=t;x.style.position='fixed';x.style.opacity='0';document.body.appendChild(x);x.select();try{{document.execCommand('copy');b.innerText='تم النسخ ✓'}}catch(e){{b.innerText='حدد الكود وانسخه'}}x.remove()}}</script></body></html>'''
 
 
 def start_qr_web_server():
@@ -2211,6 +2213,16 @@ def init_db():
             FOREIGN KEY(card_id) REFERENCES qr_cards(id), FOREIGN KEY(code_id) REFERENCES qr_card_codes(id)
         );
         CREATE INDEX IF NOT EXISTS idx_qr_assign_user ON qr_card_assignments(user_id);
+        CREATE TABLE IF NOT EXISTS qr_card_assignment_codes (
+            assignment_id INTEGER NOT NULL,
+            code_id INTEGER NOT NULL UNIQUE,
+            position INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (assignment_id, code_id),
+            FOREIGN KEY(assignment_id) REFERENCES qr_card_assignments(id),
+            FOREIGN KEY(code_id) REFERENCES qr_card_codes(id)
+        );
+        INSERT OR IGNORE INTO qr_card_assignment_codes(assignment_id,code_id,position)
+            SELECT id,code_id,1 FROM qr_card_assignments;
         """)
         for slug, title, duration, capacity, price in (
             ("snapplus-12m", "Snapchat+", "12 شهر", "1000 GB", 2400),
@@ -5043,15 +5055,15 @@ async def callback_handler(update, context):
             with db() as conn:
                 card = conn.execute("SELECT * FROM qr_cards WHERE id=?", (cid,)).fetchone()
                 count = int(conn.execute("SELECT COUNT(*) FROM qr_card_codes WHERE card_id=?", (cid,)).fetchone()[0])
-                assigned = int(conn.execute("SELECT COUNT(*) FROM qr_card_assignments WHERE card_id=? AND status='active'", (cid,)).fetchone()[0])
-                used = int(conn.execute("SELECT COUNT(*) FROM qr_card_assignments WHERE card_id=?", (cid,)).fetchone()[0])
+                assigned = int(conn.execute("SELECT COUNT(*) FROM qr_card_assignment_codes ac JOIN qr_card_assignments a ON a.id=ac.assignment_id WHERE a.card_id=? AND a.status='active'", (cid,)).fetchone()[0])
+                used = int(conn.execute("SELECT COUNT(DISTINCT ac.code_id) FROM qr_card_assignment_codes ac JOIN qr_card_assignments a ON a.id=ac.assignment_id WHERE a.card_id=?", (cid,)).fetchone()[0])
                 available = count - used
             if not card: await query.answer("البطاقة غير موجودة.", show_alert=True); return
             await query.answer()
             await edit_query_message(query, f"🎟️ {card['title']}\n\n📅 المدة: {card['duration']}\n💾 السعة: {card['capacity']}\n💰 السعر: {int(card['price'])} دج\n🔐 إجمالي الأكواد: {count}\n🟢 متاح: {available} | 📦 مخصص/ملغى: {used}\n🎬 الفيديو: {'مضاف' if card['video_path'] else 'غير مضاف'}", reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("➕ إضافة كود تفعيل", callback_data=f"qrcard:addcode:{cid}")],
                 [InlineKeyboardButton("🎬 إضافة / تغيير الفيديو", callback_data=f"qrcard:addvideo:{cid}")],
-                [InlineKeyboardButton("🎫 تخصيص كود لزبون + QR خاص", callback_data=f"qrcard:assign:{cid}")],
+                [InlineKeyboardButton("🎫 تخصيص أكواد لزبون + QR خاص", callback_data=f"qrcard:assign:{cid}")],
                 [InlineKeyboardButton("📋 الأكواد المتاحة", callback_data=f"qrcard:codes:{cid}")],
                 [InlineKeyboardButton("🗑️ حذف كود من المخزون", callback_data=f"qrcard:delete:{cid}")],
                 [InlineKeyboardButton("🗑️ حذف كل الأكواد المتاحة", callback_data=f"qrcard:deleteall:{cid}")],
@@ -5060,23 +5072,23 @@ async def callback_handler(update, context):
                 [InlineKeyboardButton("🔙 رجوع", callback_data="qrcard:list")],
             ])); return
         if action == "assign" and len(parts) == 3:
-            context.user_data["qr_admin_step"] = {"step": "assign", "card_id": int(parts[2])}
-            await query.answer(); await query.message.reply_text("أرسل اسم الزبون أو رقم الطلب أو رقم الهاتف (للتعريف فقط). لا يحتاج الزبون إلى Telegram. سأخصص له كوداً واحداً وأرسل لك QR والرابط لتبعثهما له عبر WhatsApp أو أي وسيلة. للإلغاء /cancel."); return
+            context.user_data["qr_admin_step"] = {"step": "assign_customer", "card_id": int(parts[2])}
+            await query.answer(); await query.message.reply_text("أرسل اسم الزبون أو رقم الطلب أو رقم الهاتف للتعريف به. بعدها تختار عدد الأكواد (مثلاً 2). الزبون لا يحتاج Telegram. للإلغاء /cancel."); return
         if action == "delete" and len(parts) == 3:
             cid=int(parts[2])
-            with db() as conn: rows=conn.execute("SELECT c.id FROM qr_card_codes c WHERE c.card_id=? AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id) ORDER BY c.id",(cid,)).fetchall()
+            with db() as conn: rows=conn.execute("SELECT c.id FROM qr_card_codes c WHERE c.card_id=? AND NOT EXISTS(SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=c.id) AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id) ORDER BY c.id",(cid,)).fetchall()
             if not rows: await query.answer("لا توجد أكواد متاحة للحذف.",show_alert=True); return
             kb=[[InlineKeyboardButton(f"حذف الكود المتاح #{r['id']}",callback_data=f"qrcard:deleteone:{r['id']}:{cid}")] for r in rows[:30]]
             kb.append([InlineKeyboardButton("رجوع",callback_data=f"qrcard:manage:{cid}")])
             await query.answer(); await edit_query_message(query,"اختر الكود المتاح الذي تريد حذفه:",reply_markup=InlineKeyboardMarkup(kb)); return
         if action == "deleteone" and len(parts) == 4:
             code_id,cid=int(parts[2]),int(parts[3])
-            with db() as conn: cur=conn.execute("DELETE FROM qr_card_codes WHERE id=? AND card_id=? AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=qr_card_codes.id)",(code_id,cid))
+            with db() as conn: cur=conn.execute("DELETE FROM qr_card_codes WHERE id=? AND card_id=? AND NOT EXISTS(SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=qr_card_codes.id) AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=qr_card_codes.id)",(code_id,cid))
             await query.answer("تم حذف الكود." if cur.rowcount else "لم يتم الحذف؛ ربما الكود مخصص بالفعل.",show_alert=True)
             await query.message.reply_text("🎟️ إدارة البطاقة:",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع للبطاقة",callback_data=f"qrcard:manage:{cid}")]])); return
         if action == "deleteall" and len(parts) == 3:
             cid=int(parts[2])
-            with db() as conn: cur=conn.execute("DELETE FROM qr_card_codes WHERE card_id=? AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=qr_card_codes.id)",(cid,))
+            with db() as conn: cur=conn.execute("DELETE FROM qr_card_codes WHERE card_id=? AND NOT EXISTS(SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=qr_card_codes.id) AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=qr_card_codes.id)",(cid,))
             await query.answer(f"تم حذف {cur.rowcount} كود متاح.",show_alert=True); return
         if action == "revoke" and len(parts) == 3:
             cid=int(parts[2])
@@ -5094,7 +5106,7 @@ async def callback_handler(update, context):
             await query.message.reply_text("أرسل كود التفعيل كما هو. للإلغاء /cancel." if action == "addcode" else "أرسل الفيديو الآن كفيديو Telegram (MP4 مفضل). للإلغاء /cancel.")
             return
         if action == "codes" and len(parts) == 3:
-            with db() as conn: rows = conn.execute("SELECT c.id,c.code FROM qr_card_codes c WHERE c.card_id=? AND NOT EXISTS (SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id) ORDER BY c.id", (int(parts[2]),)).fetchall()
+            with db() as conn: rows = conn.execute("SELECT c.id,c.code FROM qr_card_codes c WHERE c.card_id=? AND NOT EXISTS (SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=c.id) AND NOT EXISTS (SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id) ORDER BY c.id", (int(parts[2]),)).fetchall()
             await query.answer(); await query.message.reply_text("🔐 الأكواد المتاحة فقط (المخصصة مخفية):\n\n" + ("\n".join(f"{r['id']}. {r['code']}" for r in rows) or "لا توجد أكواد متاحة.")[:3800]); return
         if action == "toggle" and len(parts) == 3:
             with db() as conn: conn.execute("UPDATE qr_cards SET active=CASE active WHEN 1 THEN 0 ELSE 1 END WHERE id=?", (int(parts[2]),))
@@ -9152,20 +9164,36 @@ async def text_handler(update, context):
     text = (message.text or "").strip()
 
     qr_step = context.user_data.get("qr_admin_step")
-    if is_admin(user_id) and qr_step and qr_step.get("step") == "assign":
-        if text.lower()=="/cancel": context.user_data.pop("qr_admin_step",None); await message.reply_text("تم إلغاء العملية."); return
-        customer_ref = text.strip()
-        if not customer_ref or len(customer_ref) > 120:
+    if is_admin(user_id) and qr_step and qr_step.get("step") == "assign_customer":
+        if text.lower()=="/cancel":
+            context.user_data.pop("qr_admin_step",None); await message.reply_text("تم إلغاء العملية."); return
+        customer_ref=text.strip()
+        if not customer_ref or len(customer_ref)>120:
             await message.reply_text("أرسل اسم الزبون أو رقم الطلب أو الهاتف (حتى 120 حرفاً)، أو /cancel."); return
-        card_id=int(qr_step["card_id"]); token=secrets.token_urlsafe(36)
+        context.user_data["qr_admin_step"]={"step":"assign_count","card_id":int(qr_step["card_id"]),"customer_ref":customer_ref}
+        await message.reply_text("كم كود تحب تخصص لهذا الزبون؟ أرسل رقماً من 1 إلى 10. مثال: 2")
+        return
+    if is_admin(user_id) and qr_step and qr_step.get("step") == "assign_count":
+        if text.lower()=="/cancel":
+            context.user_data.pop("qr_admin_step",None); await message.reply_text("تم إلغاء العملية."); return
+        try:
+            code_count=int(text)
+            if not 1<=code_count<=10: raise ValueError()
+        except Exception:
+            await message.reply_text("أرسل عدداً صحيحاً من 1 إلى 10، أو /cancel."); return
+        card_id=int(qr_step["card_id"]); customer_ref=qr_step["customer_ref"]; token=secrets.token_urlsafe(36)
         try:
             with db() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 card=conn.execute("SELECT * FROM qr_cards WHERE id=? AND active=1",(card_id,)).fetchone()
-                if not card: conn.rollback(); await message.reply_text("البطاقة غير موجودة أو معطلة."); return
-                stock=conn.execute("SELECT c.id FROM qr_card_codes c WHERE c.card_id=? AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id) ORDER BY c.id LIMIT 1",(card_id,)).fetchone()
-                if not stock: conn.rollback(); await message.reply_text("❌ لا توجد أكواد متاحة. أضف كوداً للمخزون أولاً."); return
-                conn.execute("INSERT INTO qr_card_assignments(card_id,code_id,token,user_id,status,assigned_at) VALUES(?,?,?,?, 'active', ?)",(card_id,stock['id'],token,customer_ref,now_text()))
+                if not card:
+                    conn.rollback(); await message.reply_text("البطاقة غير موجودة أو معطلة."); return
+                stock=conn.execute("SELECT c.id FROM qr_card_codes c WHERE c.card_id=? AND NOT EXISTS(SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=c.id) AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id) ORDER BY c.id LIMIT ?",(card_id,code_count)).fetchall()
+                if len(stock)<code_count:
+                    conn.rollback(); await message.reply_text(f"❌ المخزون غير كافٍ. طلبت {code_count} أكواد والمتاح حالياً {len(stock)}."); return
+                cur=conn.execute("INSERT INTO qr_card_assignments(card_id,code_id,token,user_id,status,assigned_at) VALUES(?,?,?,?, 'active', ?)",(card_id,stock[0]["id"],token,customer_ref,now_text()))
+                assignment_id=cur.lastrowid
+                conn.executemany("INSERT INTO qr_card_assignment_codes(assignment_id,code_id,position) VALUES(?,?,?)",[(assignment_id,item["id"],i) for i,item in enumerate(stock,1)])
                 conn.commit()
             if not PUBLIC_BASE_URL:
                 with db() as conn: conn.execute("UPDATE qr_card_assignments SET status='revoked',revoked_at=? WHERE token=?",(now_text(),token))
@@ -9174,12 +9202,12 @@ async def text_handler(update, context):
             url=PUBLIC_BASE_URL+"/qr/"+token
             qr=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_H,box_size=10,border=3); qr.add_data(url); qr.make(fit=True)
             bio=io.BytesIO(); qr.make_image(fill_color="black",back_color="white").save(bio,format="PNG"); bio.seek(0)
-            await message.reply_photo(photo=bio,caption=f"🎟️ QR خاص بالزبون: {customer_ref}\n📅 {card['duration']} | 💾 {card['capacity']}\nأرسل هذه الصورة أو الرابط للزبون عبر WhatsApp أو أي وسيلة. لا تنشرهما علناً.")
-            await message.reply_text("✅ تم تخصيص كود واحد لهذا الزبون.\n🔗 الرابط الخاص (يفتح من أي هاتف أو كمبيوتر):\n" + url + "\n\n⚠️ أي شخص يملك الرابط أو صورة QR يستطيع رؤية الكود؛ أرسله للزبون فقط.")
+            await message.reply_photo(photo=bio,caption=f"🎟️ QR خاص بالزبون: {customer_ref}\n📅 {card['duration']} | 💾 {card['capacity']}\n🔐 عدد الأكواد: {code_count}\nأرسل الصورة أو الرابط للزبون عبر WhatsApp أو أي وسيلة.")
+            await message.reply_text(f"✅ تم تخصيص {code_count} كود/أكواد لنفس الزبون.\n🔗 الرابط الخاص (يفتح من أي هاتف أو كمبيوتر):\n{url}\n\n⚠️ من يملك الرابط أو صورة QR يستطيع رؤية كل الأكواد؛ أرسله للزبون فقط.")
             context.user_data.pop("qr_admin_step",None)
         except Exception:
-            logger.exception("QR assignment failed")
-            await message.reply_text("❌ تعذر إنشاء أو إرسال QR إلى الإدارة. إذا تم تخصيص الكود قبل الفشل، راجع قائمة «إلغاء QR مخصص» قبل إعادة المحاولة حتى لا يضيع الكود.")
+            logger.exception("QR multi-code assignment failed")
+            await message.reply_text("❌ تعذر إتمام التخصيص. راجع قائمة إلغاء QR المخصص قبل إعادة المحاولة حتى لا تبقى أكواد محجوزة.")
         return
     if is_admin(user_id) and qr_step and qr_step.get("step") == "code":
         if text.lower() == "/cancel":
