@@ -10,6 +10,11 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import asyncio
 import base64
+import secrets
+import threading
+import mimetypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 from types import SimpleNamespace
 
 from telegram import (
@@ -42,6 +47,10 @@ from telegram.ext import (
 )
 
 TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+PUBLIC_BASE_URL = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+QR_WEB_PORT = int(os.getenv("QR_WEB_PORT", os.getenv("PORT", "8080")))
+QR_MEDIA_DIR = os.getenv("QR_MEDIA_DIR", "qr_card_media")
+QR_WEB_SERVER = None
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = os.getenv("DB_PATH", "seradj_store.db")
 WHATSAPP_NUMBER = os.getenv("WHATSAPP_NUMBER", "213671629818")
@@ -651,11 +660,80 @@ async def balance_off_command(update, context):
     await update.effective_message.reply_text("⏸️ تم إيقاف طلب الأرصدة كل ساعة.")
 
 
+def _qr_card_page(slug):
+    with db() as conn:
+        card = conn.execute("SELECT * FROM qr_cards WHERE slug=? AND active=1", (slug,)).fetchone()
+        if not card:
+            return None
+        codes = conn.execute("SELECT code FROM qr_card_codes WHERE card_id=? ORDER BY id", (card["id"],)).fetchall()
+    title = html.escape(card["title"] or "Snapchat+")
+    duration = html.escape(card["duration"] or "")
+    capacity = html.escape(card["capacity"] or "")
+    code_html = "".join('<div class="code"><span>' + html.escape(row["code"]) + '</span><button onclick="copyCode(this)">نسخ الكود</button></div>' for row in codes)
+    if not code_html:
+        code_html = '<p class="empty">سيتم إضافة كود التفعيل قريباً.</p>'
+    video = ""
+    video_path = card["video_path"] or ""
+    if video_path and os.path.isfile(video_path):
+        video = '<video controls playsinline preload="metadata"><source src="/qr-media/' + html.escape(os.path.basename(video_path)) + '" type="video/mp4"></video>'
+    return f'''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#07152e"><title>SERADJ STORE | {title}</title><style>*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;background:radial-gradient(circle at top,#153d77,#050b18 65%);color:#fff;font-family:Arial,Tahoma,sans-serif;padding:22px;display:flex;align-items:center;justify-content:center}}.card{{width:min(100%,560px);background:linear-gradient(145deg,#12294b,#081426);border:1px solid #3974b8;border-radius:26px;padding:26px;box-shadow:0 22px 70px #0009}}.brand{{color:#71b7ff;font-weight:800;letter-spacing:2px;text-align:center}}h1{{text-align:center;font-size:30px;margin:12px 0}}.details{{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:22px 0}}.item{{background:#ffffff10;border:1px solid #ffffff20;border-radius:15px;padding:16px;text-align:center}}.item small{{display:block;color:#a9c9ef;margin-bottom:7px}}.item b{{font-size:20px}}.price{{text-align:center;font-size:28px;color:#79c2ff;font-weight:bold;margin:15px}}h2{{font-size:19px;margin-top:25px}}video{{width:100%;border-radius:16px;background:#000;margin-top:8px}}.code{{display:flex;gap:8px;align-items:center;background:#020b18;border:1px solid #31577f;border-radius:12px;padding:12px;margin:10px 0;min-width:0}}.code span{{direction:ltr;overflow-wrap:anywhere;flex:1;font-weight:bold}}button{{border:0;border-radius:10px;background:#1685e8;color:white;padding:11px 13px;font-weight:bold;cursor:pointer;white-space:nowrap}}.empty{{color:#b9c7d8;text-align:center}}footer{{text-align:center;color:#91a9c5;font-size:12px;margin-top:25px}}@media(max-width:380px){{.card{{padding:17px}}.code{{flex-direction:column;align-items:stretch}}button{{width:100%}}}}</style></head><body><main class="card"><div class="brand">SERADJ STORE</div><h1>{title}</h1><div class="details"><div class="item"><small>مدة الاشتراك</small><b>{duration}</b></div><div class="item"><small>السعة</small><b>{capacity}</b></div></div><div class="price">{int(card['price']):,} دج</div>{video}<h2>🔐 أكواد التفعيل</h2>{code_html}<footer>بطاقة رقمية من SERADJ STORE</footer></main><script>function copyCode(btn){{const t=btn.parentElement.querySelector('span').innerText;navigator.clipboard.writeText(t).then(()=>{{btn.innerText='تم النسخ ✓';setTimeout(()=>btn.innerText='نسخ الكود',1800)}}).catch(()=>{{const x=document.createElement('textarea');x.value=t;document.body.appendChild(x);x.select();document.execCommand('copy');x.remove();btn.innerText='تم النسخ ✓'}})}}</script></body></html>'''
+
+
+def start_qr_web_server():
+    global QR_WEB_SERVER
+    if QR_WEB_SERVER is not None:
+        return
+    os.makedirs(QR_MEDIA_DIR, exist_ok=True)
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = unquote(self.path.split('?', 1)[0])
+            if path.startswith('/qr-media/'):
+                name = os.path.basename(path[len('/qr-media/'):])
+                target = os.path.abspath(os.path.join(QR_MEDIA_DIR, name))
+                if not target.startswith(os.path.abspath(QR_MEDIA_DIR) + os.sep) or not os.path.isfile(target):
+                    self.send_error(404); return
+                try:
+                    with open(target, 'rb') as f: body = f.read()
+                    self.send_response(200); self.send_header('Content-Type', mimetypes.guess_type(target)[0] or 'application/octet-stream'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+                except Exception: self.send_error(500)
+                return
+            if path.startswith('/qr/'):
+                page = _qr_card_page(path[len('/qr/'):])
+                if page is None: self.send_error(404); return
+                body = page.encode('utf-8'); self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body); return
+            self.send_error(404)
+        def log_message(self, fmt, *args):
+            logger.info('QR web: ' + fmt, *args)
+    try:
+        QR_WEB_SERVER = ThreadingHTTPServer(('0.0.0.0', QR_WEB_PORT), Handler)
+        threading.Thread(target=QR_WEB_SERVER.serve_forever, name='qr-card-web', daemon=True).start()
+        logger.info('QR card web server listening on port %s', QR_WEB_PORT)
+    except OSError:
+        logger.exception('Could not start QR card web server on port %s', QR_WEB_PORT)
+
+
+def qr_card_keyboard():
+    with db() as conn:
+        cards = conn.execute('SELECT id,duration,capacity,price,active FROM qr_cards ORDER BY id').fetchall()
+    rows = []
+    for c in cards:
+        state = 'مفعلة' if c['active'] else 'معطلة'
+        rows.append([InlineKeyboardButton(f"{c['duration']} | {c['capacity']} | {int(c['price'])} دج ({state})", callback_data=f"qrcard:manage:{c['id']}")])
+    rows.append([InlineKeyboardButton('🔄 تحديث', callback_data='qrcard:list')])
+    return InlineKeyboardMarkup(rows)
+
+
+async def show_qr_card_admin(message):
+    note = ('🌐 رابط الصفحة العامة: ' + PUBLIC_BASE_URL if PUBLIC_BASE_URL else '⚠️ يلزم ضبط PUBLIC_BASE_URL في الاستضافة حتى تعمل صفحات QR من خارج السيرفر.')
+    await message.reply_text('🎟️ إدارة بطاقات QR\n\nاختر البطاقة لإضافة أكواد التفعيل أو الفيديو، أو استخراج QR.\n\n' + note, reply_markup=qr_card_keyboard())
+
+
 async def post_init(application):
     # Do not await Telethon connection here. PTB starts polling only after
     # post_init returns; a stalled user-session connect could leave the process
     # running while the bot never receives /start or other updates.
     logger.info("post_init: starting background services; Telegram polling can proceed")
+    start_qr_web_server()
     _track_sim_lifecycle_task(sim_user_supervisor_loop(application), "sim-user-supervisor")
     _track_sim_lifecycle_task(sim_balance_hourly_loop(application), "sim-balance-hourly-loop")
     _track_sim_lifecycle_task(scheduled_broadcast_loop(application), "scheduled-broadcast-loop")
@@ -724,6 +802,7 @@ ADMIN_SUBMENUS = {
     ],
     "🛍️ إدارة المتجر": [
         ["➕ إضافة", "🎮 إدارة الألعاب"],
+        ["🎟️ بطاقات QR"],
         ["✨ إدارة إيموجيات Premium"],
         ["🔙 لوحة الإدارة"],
     ],
@@ -2096,6 +2175,25 @@ def init_db():
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('marketing_reminder_count','2')")
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('marketing_reminder_interval_minutes','1440')")
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('marketing_reminder_text',?)", ("👋 ما زلت ما طلبتش من SERADJ STORE؟ 🛍️\\nتصفح العروض واختار الخدمة اللي تحتاجها!",))
+
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS qr_cards (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL, duration TEXT NOT NULL, capacity TEXT NOT NULL,
+            price INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+            video_path TEXT DEFAULT '', created_at TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS qr_card_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER NOT NULL,
+            code TEXT NOT NULL, created_at TEXT DEFAULT '',
+            FOREIGN KEY(card_id) REFERENCES qr_cards(id)
+        );
+        """)
+        for slug, title, duration, capacity, price in (
+            ("snapplus-12m", "Snapchat+", "12 شهر", "1000 GB", 2400),
+            ("snapplus-1m", "Snapchat+", "شهر واحد", "250 GB", 600),
+        ):
+            conn.execute("INSERT OR IGNORE INTO qr_cards(slug,title,duration,capacity,price,created_at) VALUES(?,?,?,?,?,?)", (slug,title,duration,capacity,price,now_text()))
 
         # Safe additive migrations for an existing production database.
         order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
@@ -3808,6 +3906,20 @@ async def document_handler(update, context):
 async def photo_handler(update, context):
     user = update.effective_user
     message = update.effective_message
+    qr_step = context.user_data.get("qr_admin_step") if user and is_admin(user.id) else None
+    if qr_step and qr_step.get("step") == "video":
+        if not message.video:
+            await message.reply_text("أرسل الفيديو كفيديو Telegram، أو /cancel للإلغاء."); return
+        try:
+            os.makedirs(QR_MEDIA_DIR, exist_ok=True)
+            tg_file = await context.bot.get_file(message.video.file_id)
+            target = os.path.abspath(os.path.join(QR_MEDIA_DIR, f"qr_card_{int(qr_step['card_id'])}.mp4"))
+            await tg_file.download_to_drive(custom_path=target)
+            with db() as conn: conn.execute("UPDATE qr_cards SET video_path=? WHERE id=?", (target,int(qr_step["card_id"])))
+            context.user_data.pop("qr_admin_step", None); await message.reply_text("✅ تم حفظ فيديو البطاقة وسيظهر في صفحة QR.")
+        except Exception:
+            logger.exception("Could not save QR card video"); await message.reply_text("❌ تعذر حفظ الفيديو. حاول مرة أخرى أو /cancel.")
+        return
     if user and is_admin(user.id) and context.user_data.get("admin_step") == "notify_broadcast_photo" and message.photo:
         context.user_data["pending_broadcast_photo_file_id"] = message.photo[-1].file_id
         context.user_data["admin_step"] = "notify_broadcast_buttons"
@@ -4895,6 +5007,56 @@ async def callback_handler(update, context):
     # Default for ordinary section/navigation callbacks; set True only when
     # a group/admin terminal order action is normalized to status:... below.
     group_order_terminal_action = False
+
+    if data.startswith("qrcard:"):
+        if not is_admin(user_id):
+            await query.answer("هذا القسم خاص بالإدارة.", show_alert=True); return
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else "list"
+        if action == "list":
+            await query.answer(); await edit_query_message(query, "🎟️ بطاقات QR\nاختر البطاقة المطلوبة:", reply_markup=qr_card_keyboard()); return
+        if action == "manage" and len(parts) == 3:
+            cid = int(parts[2])
+            with db() as conn:
+                card = conn.execute("SELECT * FROM qr_cards WHERE id=?", (cid,)).fetchone()
+                count = int(conn.execute("SELECT COUNT(*) FROM qr_card_codes WHERE card_id=?", (cid,)).fetchone()[0])
+            if not card: await query.answer("البطاقة غير موجودة.", show_alert=True); return
+            url = PUBLIC_BASE_URL + "/qr/" + card["slug"] if PUBLIC_BASE_URL else "غير مضبوط"
+            await query.answer()
+            await edit_query_message(query, f"🎟️ {card['title']}\n\n📅 المدة: {card['duration']}\n💾 السعة: {card['capacity']}\n💰 السعر: {int(card['price'])} دج\n🔐 عدد الأكواد: {count}\n🎬 الفيديو: {'مضاف' if card['video_path'] else 'غير مضاف'}\n🌐 الرابط: {url}", reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("➕ إضافة كود تفعيل", callback_data=f"qrcard:addcode:{cid}")],
+                [InlineKeyboardButton("🎬 إضافة / تغيير الفيديو", callback_data=f"qrcard:addvideo:{cid}")],
+                [InlineKeyboardButton("📷 إنشاء وإرسال QR", callback_data=f"qrcard:qr:{cid}")],
+                [InlineKeyboardButton("🔐 عرض الأكواد", callback_data=f"qrcard:codes:{cid}")],
+                [InlineKeyboardButton("⏯️ تفعيل / تعطيل", callback_data=f"qrcard:toggle:{cid}")],
+                [InlineKeyboardButton("🔙 رجوع", callback_data="qrcard:list")],
+            ])); return
+        if action in ("addcode", "addvideo") and len(parts) == 3:
+            context.user_data["qr_admin_step"] = {"step": "code" if action == "addcode" else "video", "card_id": int(parts[2])}
+            await query.answer()
+            await query.message.reply_text("أرسل كود التفعيل كما هو. للإلغاء /cancel." if action == "addcode" else "أرسل الفيديو الآن كفيديو Telegram (MP4 مفضل). للإلغاء /cancel.")
+            return
+        if action == "codes" and len(parts) == 3:
+            with db() as conn: rows = conn.execute("SELECT id,code FROM qr_card_codes WHERE card_id=? ORDER BY id", (int(parts[2]),)).fetchall()
+            await query.answer(); await query.message.reply_text("🔐 أكواد البطاقة:\n\n" + ("\n".join(f"{r['id']}. {r['code']}" for r in rows) or "لا توجد أكواد بعد.")[:3800]); return
+        if action == "toggle" and len(parts) == 3:
+            with db() as conn: conn.execute("UPDATE qr_cards SET active=CASE active WHEN 1 THEN 0 ELSE 1 END WHERE id=?", (int(parts[2]),))
+            await query.answer("تم تحديث حالة البطاقة."); await query.message.reply_text("🎟️ إدارة بطاقات QR:", reply_markup=qr_card_keyboard()); return
+        if action == "qr" and len(parts) == 3:
+            with db() as conn: card = conn.execute("SELECT * FROM qr_cards WHERE id=?", (int(parts[2]),)).fetchone()
+            if not card: await query.answer("البطاقة غير موجودة.", show_alert=True); return
+            if not PUBLIC_BASE_URL: await query.answer("اضبط PUBLIC_BASE_URL في الاستضافة أولاً.", show_alert=True); return
+            try:
+                import qrcode
+                url = PUBLIC_BASE_URL + "/qr/" + card["slug"]
+                qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_H, box_size=10, border=4)
+                qr.add_data(url); qr.make(fit=True)
+                img = qr.make_image(fill_color="#07152e", back_color="white")
+                bio = io.BytesIO(); img.save(bio, format="PNG"); bio.seek(0)
+                await query.answer("تم إنشاء QR."); await query.message.reply_photo(photo=bio, caption=f"📷 QR بطاقة {card['duration']}\n{url}\n\nاطبع الصورة أو شاركها مع الزبائن.")
+            except Exception:
+                logger.exception("Could not generate QR card image"); await query.answer("تعذر إنشاء QR. تحقق من تثبيت qrcode و Pillow.", show_alert=True)
+            return
 
     if data.startswith("admin_dash_"):
         if not is_admin(user_id):
@@ -8944,6 +9106,21 @@ async def text_handler(update, context):
         return
     user_id = update.effective_user.id
     text = (message.text or "").strip()
+
+    qr_step = context.user_data.get("qr_admin_step")
+    if is_admin(user_id) and qr_step and qr_step.get("step") == "code":
+        if text.lower() == "/cancel":
+            context.user_data.pop("qr_admin_step", None); await message.reply_text("تم إلغاء العملية."); return
+        code = text.strip()
+        if not code or len(code) > 300:
+            await message.reply_text("الكود غير صالح أو طويل جداً. أعد إرساله أو /cancel."); return
+        with db() as conn:
+            exists = conn.execute("SELECT 1 FROM qr_cards WHERE id=?", (qr_step["card_id"],)).fetchone()
+            if not exists: context.user_data.pop("qr_admin_step", None); await message.reply_text("البطاقة غير موجودة."); return
+            conn.execute("INSERT INTO qr_card_codes(card_id,code,created_at) VALUES(?,?,?)", (qr_step["card_id"],code,now_text()))
+        context.user_data.pop("qr_admin_step", None); await message.reply_text("✅ تم حفظ كود التفعيل. تقدر تضيف كوداً آخر من قائمة البطاقة."); return
+    if is_admin(user_id) and text == "🎟️ بطاقات QR":
+        await show_qr_card_admin(message); return
 
     if is_admin(user_id) and context.user_data.get("awaiting_admin_order_search"):
         if text.lower() == "/cancel":
