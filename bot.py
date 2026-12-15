@@ -695,7 +695,15 @@ def _qr_card_page(token):
         code_blocks.append(f'<div class="code-row"><input id="activation-code-{i}" value="{safe_code}" readonly aria-label="كود التفعيل {i}"><button type="button" onclick="copyCode({i})">نسخ الكود {i}</button></div>')
     codes_html=''.join(code_blocks)
     if row['video_path'] and os.path.isfile(row['video_path']):
-        video_html='<div class="video-frame"><video controls playsinline preload="metadata"><source src="/qr-media/'+html.escape(os.path.basename(row['video_path']))+'" type="video/mp4">متصفحك لا يدعم تشغيل الفيديو.</video></div>'
+        # The media URL is scoped to this private QR token, never to a public filename.
+        media_url='/qr-media/'+token
+        video_html=(
+            '<div class="video-frame"><video controls playsinline preload="metadata" '
+            'controlsList="nodownload noplaybackrate" disablePictureInPicture '
+            'disableRemotePlayback draggable="false" oncontextmenu="return false">'
+            '<source src="'+html.escape(media_url,quote=True)+'" type="video/mp4">'
+            'متصفحك لا يدعم تشغيل الفيديو.</video></div>'
+        )
     else:
         video_html='<div class="video-placeholder"><span class="play">▶</span><b>فيديو شرح تفعيل اشتراك Snapchat+</b><small>سيظهر الفيديو هنا عند إضافته من الإدارة</small></div>'
     return f'''<!doctype html><html lang="ar" dir="rtl"><head>
@@ -710,7 +718,7 @@ def _qr_card_page(token):
 </style></head><body><main class="wrap"><header class="brand"><span class="ghost">👻</span><span>Snapchat<span class="plus">+</span></span></header><p class="intro">بطاقة تفعيل اشتراكك في سناب شات +</p>
 <section class="panel"><h1>{title}</h1><div class="details"><div class="detail"><small>📅 مدة الاشتراك</small><b>{duration}</b></div><div class="detail"><small>💾 السعة</small><b>{capacity}</b></div></div><h2>🎬 شاهد فيديو كيفية التفعيل</h2>{video_html}<div class="code-area"><div class="code-label"><span class="key">🔑</span><span>كود التفعيل الخاص بك</span></div>{codes_html}</div></section>
 <footer class="support"><span class="support-icon">◉</span><p>في حالة مواجهة مشكلة<br><strong>يرجى مراسلة منصة الشراء</strong></p></footer><div class="foot">Snapchat+ · بطاقة رقمية</div></main>
-<script>function copyCode(n){{const field=document.getElementById('activation-code-'+n),value=field.value,btn=field.parentElement.querySelector('button');function success(){{const old=btn.textContent;btn.textContent='تم النسخ ✓';setTimeout(()=>btn.textContent=old,1800)}}function fallback(){{field.focus();field.select();try{{document.execCommand('copy');success()}}catch(e){{btn.textContent='حدد الكود وانسخه'}}}}if(navigator.clipboard&&window.isSecureContext){{navigator.clipboard.writeText(value).then(success).catch(fallback)}}else fallback()}}</script></body></html>'''
+<script>document.addEventListener('contextmenu',function(e){{if(e.target.closest('.video-frame'))e.preventDefault()}});document.addEventListener('dragstart',function(e){{if(e.target.closest('.video-frame'))e.preventDefault()}});function copyCode(n){{const field=document.getElementById('activation-code-'+n),value=field.value,btn=field.parentElement.querySelector('button');function success(){{const old=btn.textContent;btn.textContent='تم النسخ ✓';setTimeout(()=>btn.textContent=old,1800)}}function fallback(){{field.focus();field.select();try{{document.execCommand('copy');success()}}catch(e){{btn.textContent='حدد الكود وانسخه'}}}}if(navigator.clipboard&&window.isSecureContext){{navigator.clipboard.writeText(value).then(success).catch(fallback)}}else fallback()}}</script></body></html>'''
 
 
 def start_qr_web_server():
@@ -719,21 +727,81 @@ def start_qr_web_server():
         return
     os.makedirs(QR_MEDIA_DIR, exist_ok=True)
     class Handler(BaseHTTPRequestHandler):
+        def _serve_private_video(self, token, head_only=False):
+            # A video is served only while the matching QR assignment is active.
+            if not re.fullmatch(r'[A-Za-z0-9_-]{40,80}', token):
+                self.send_error(404); return
+            with db() as conn:
+                row = conn.execute("""
+                    SELECT card.video_path FROM qr_card_assignments a
+                    JOIN qr_cards card ON card.id=a.card_id
+                    WHERE a.token=? AND a.status='active' AND card.active=1 LIMIT 1
+                """, (token,)).fetchone()
+            if not row or not row['video_path']:
+                self.send_error(404); return
+            target = os.path.abspath(row['video_path'])
+            media_root = os.path.abspath(QR_MEDIA_DIR)
+            if not target.startswith(media_root + os.sep) or not os.path.isfile(target):
+                self.send_error(404); return
+            try:
+                size = os.path.getsize(target)
+                start, end, status = 0, max(0, size - 1), 200
+                range_header = self.headers.get('Range', '')
+                if range_header:
+                    match = re.fullmatch(r'bytes=(\d*)-(\d*)', range_header.strip())
+                    if not match:
+                        self.send_response(416); self.send_header('Content-Range', f'bytes */{size}'); self.end_headers(); return
+                    first, last = match.groups()
+                    if first:
+                        start = int(first); end = int(last) if last else end
+                    elif last:
+                        suffix = int(last); start = max(0, size - suffix)
+                    if start >= size or end < start:
+                        self.send_response(416); self.send_header('Content-Range', f'bytes */{size}'); self.end_headers(); return
+                    end = min(end, size - 1); status = 206
+                length = max(0, end - start + 1)
+                self.send_response(status)
+                self.send_header('Content-Type', 'video/mp4')
+                self.send_header('Content-Length', str(length))
+                self.send_header('Accept-Ranges', 'bytes')
+                self.send_header('Cache-Control', 'private, no-store, no-cache, must-revalidate, max-age=0')
+                self.send_header('Pragma', 'no-cache')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Content-Disposition', 'inline')
+                if status == 206:
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+                self.end_headers()
+                if head_only:
+                    return
+                with open(target, 'rb') as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining:
+                        chunk = f.read(min(64 * 1024, remaining))
+                        if not chunk: break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception:
+                logger.exception('Private QR video response failed')
+                try: self.send_error(500)
+                except Exception: pass
+
+        def do_HEAD(self):
+            path = unquote(self.path.split('?', 1)[0])
+            if path.startswith('/qr-media/'):
+                self._serve_private_video(path[len('/qr-media/'):], head_only=True)
+            else:
+                self.send_error(404)
+
         def do_GET(self):
             path = unquote(self.path.split('?', 1)[0])
             if path == '/':
                 body = '<!doctype html><html lang=\"ar\" dir=\"rtl\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>SERADJ STORE</title><body style=\"margin:0;background:#080704;color:#f5d45b;font: bold 22px Arial;text-align:center;padding:60px 15px\">SERADJ STORE<br><small style=\"color:white;font-size:14px\">Snapchat+ QR Cards Service</small></body></html>'.encode('utf-8')
                 self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body); return
             if path.startswith('/qr-media/'):
-                name = os.path.basename(path[len('/qr-media/'):])
-                target = os.path.abspath(os.path.join(QR_MEDIA_DIR, name))
-                if not target.startswith(os.path.abspath(QR_MEDIA_DIR) + os.sep) or not os.path.isfile(target):
-                    self.send_error(404); return
-                try:
-                    with open(target, 'rb') as f: body = f.read()
-                    self.send_response(200); self.send_header('Content-Type', mimetypes.guess_type(target)[0] or 'application/octet-stream'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
-                except Exception: self.send_error(500)
-                return
+                self._serve_private_video(path[len('/qr-media/'):]); return
             if path.startswith('/qr/'):
                 token = path[len('/qr/'):]
                 if not re.fullmatch(r'[A-Za-z0-9_-]{40,80}', token): self.send_error(404); return
