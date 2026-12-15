@@ -5061,7 +5061,7 @@ async def callback_handler(update, context):
             ])); return
         if action == "assign" and len(parts) == 3:
             context.user_data["qr_admin_step"] = {"step": "assign", "card_id": int(parts[2])}
-            await query.answer(); await query.message.reply_text("أرسل Telegram ID للزبون لتخصيص كود واحد متاح وإنشاء QR خاص به. للإلغاء /cancel."); return
+            await query.answer(); await query.message.reply_text("أرسل اسم الزبون أو رقم الطلب أو رقم الهاتف (للتعريف فقط). لا يحتاج الزبون إلى Telegram. سأخصص له كوداً واحداً وأرسل لك QR والرابط لتبعثهما له عبر WhatsApp أو أي وسيلة. للإلغاء /cancel."); return
         if action == "delete" and len(parts) == 3:
             cid=int(parts[2])
             with db() as conn: rows=conn.execute("SELECT c.id FROM qr_card_codes c WHERE c.card_id=? AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id) ORDER BY c.id",(cid,)).fetchall()
@@ -5082,7 +5082,7 @@ async def callback_handler(update, context):
             cid=int(parts[2])
             with db() as conn: rows=conn.execute("SELECT id,user_id FROM qr_card_assignments WHERE card_id=? AND status='active' ORDER BY id DESC LIMIT 20",(cid,)).fetchall()
             if not rows: await query.answer("لا توجد روابط مفعلة.",show_alert=True); return
-            kb=[[InlineKeyboardButton(f"إبطال #{r['id']} — {r['user_id']}",callback_data=f"qrcard:revokeone:{r['id']}")] for r in rows]
+            kb=[[InlineKeyboardButton(f"إبطال #{r['id']} — {str(r['user_id'])[:35]}",callback_data=f"qrcard:revokeone:{r['id']}")] for r in rows]
             kb.append([InlineKeyboardButton("رجوع",callback_data=f"qrcard:manage:{cid}")])
             await query.answer(); await edit_query_message(query,"اختر الرابط لإبطاله:",reply_markup=InlineKeyboardMarkup(kb)); return
         if action == "revokeone" and len(parts) == 3:
@@ -9154,11 +9154,9 @@ async def text_handler(update, context):
     qr_step = context.user_data.get("qr_admin_step")
     if is_admin(user_id) and qr_step and qr_step.get("step") == "assign":
         if text.lower()=="/cancel": context.user_data.pop("qr_admin_step",None); await message.reply_text("تم إلغاء العملية."); return
-        try:
-            target_user_id=int(text)
-            if target_user_id<=0: raise ValueError()
-        except Exception:
-            await message.reply_text("أرسل Telegram ID رقمي صحيح أو /cancel."); return
+        customer_ref = text.strip()
+        if not customer_ref or len(customer_ref) > 120:
+            await message.reply_text("أرسل اسم الزبون أو رقم الطلب أو الهاتف (حتى 120 حرفاً)، أو /cancel."); return
         card_id=int(qr_step["card_id"]); token=secrets.token_urlsafe(36)
         try:
             with db() as conn:
@@ -9167,7 +9165,7 @@ async def text_handler(update, context):
                 if not card: conn.rollback(); await message.reply_text("البطاقة غير موجودة أو معطلة."); return
                 stock=conn.execute("SELECT c.id FROM qr_card_codes c WHERE c.card_id=? AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id) ORDER BY c.id LIMIT 1",(card_id,)).fetchone()
                 if not stock: conn.rollback(); await message.reply_text("❌ لا توجد أكواد متاحة. أضف كوداً للمخزون أولاً."); return
-                conn.execute("INSERT INTO qr_card_assignments(card_id,code_id,token,user_id,status,assigned_at) VALUES(?,?,?,?, 'active', ?)",(card_id,stock['id'],token,target_user_id,now_text()))
+                conn.execute("INSERT INTO qr_card_assignments(card_id,code_id,token,user_id,status,assigned_at) VALUES(?,?,?,?, 'active', ?)",(card_id,stock['id'],token,customer_ref,now_text()))
                 conn.commit()
             if not PUBLIC_BASE_URL:
                 with db() as conn: conn.execute("UPDATE qr_card_assignments SET status='revoked',revoked_at=? WHERE token=?",(now_text(),token))
@@ -9176,12 +9174,12 @@ async def text_handler(update, context):
             url=PUBLIC_BASE_URL+"/qr/"+token
             qr=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_H,box_size=10,border=3); qr.add_data(url); qr.make(fit=True)
             bio=io.BytesIO(); qr.make_image(fill_color="black",back_color="white").save(bio,format="PNG"); bio.seek(0)
-            await context.bot.send_photo(chat_id=target_user_id,photo=bio,caption=f"🎟️ بطاقة Snapchat+ الخاصة بك\n📅 {card['duration']} | 💾 {card['capacity']}\nامسح QR أو افتح الرابط. لا تشارك هذه البطاقة مع أي شخص.")
-            await context.bot.send_message(chat_id=target_user_id,text="🔗 رابط بطاقتك الخاصة (يفتح على أي جهاز):\n"+url)
-            context.user_data.pop("qr_admin_step",None); await message.reply_text(f"✅ تم تخصيص كود وإرسال QR الخاص إلى المستخدم {target_user_id}.\nالرابط سري؛ لا تشاركه مع زبون آخر.")
+            await message.reply_photo(photo=bio,caption=f"🎟️ QR خاص بالزبون: {customer_ref}\n📅 {card['duration']} | 💾 {card['capacity']}\nأرسل هذه الصورة أو الرابط للزبون عبر WhatsApp أو أي وسيلة. لا تنشرهما علناً.")
+            await message.reply_text("✅ تم تخصيص كود واحد لهذا الزبون.\n🔗 الرابط الخاص (يفتح من أي هاتف أو كمبيوتر):\n" + url + "\n\n⚠️ أي شخص يملك الرابط أو صورة QR يستطيع رؤية الكود؛ أرسله للزبون فقط.")
+            context.user_data.pop("qr_admin_step",None)
         except Exception:
             logger.exception("QR assignment failed")
-            await message.reply_text("❌ تعذر إرسال البطاقة. تأكد أن الزبون بدأ البوت. إذا تم الحجز قبل فشل الإرسال، راجع قائمة إبطال QR قبل إعادة المحاولة.")
+            await message.reply_text("❌ تعذر إنشاء أو إرسال QR إلى الإدارة. إذا تم تخصيص الكود قبل الفشل، راجع قائمة «إلغاء QR مخصص» قبل إعادة المحاولة حتى لا يضيع الكود.")
         return
     if is_admin(user_id) and qr_step and qr_step.get("step") == "code":
         if text.lower() == "/cancel":
