@@ -668,26 +668,49 @@ QR_POSTER_BACKGROUNDS = {
 }
 
 def _qr_card_page(token):
+    """Render one private Snapchat+ landing page for this QR token."""
     with db() as conn:
-        row = conn.execute("SELECT a.id AS assignment_id, card.title, card.duration, card.capacity, card.video_path FROM qr_card_assignments a JOIN qr_cards card ON card.id=a.card_id WHERE a.token=? AND a.status='active' AND card.active=1 LIMIT 1", (token,)).fetchone()
+        row = conn.execute("""
+            SELECT a.id AS assignment_id, card.title, card.duration,
+                   card.capacity, card.video_path
+            FROM qr_card_assignments a
+            JOIN qr_cards card ON card.id=a.card_id
+            WHERE a.token=? AND a.status='active' AND card.active=1 LIMIT 1
+        """, (token,)).fetchone()
         if not row:
             return None
-        codes = conn.execute("SELECT c.code FROM qr_card_assignment_codes ac JOIN qr_card_codes c ON c.id=ac.code_id WHERE ac.assignment_id=? ORDER BY ac.position, ac.code_id", (row["assignment_id"],)).fetchall()
+        codes = conn.execute("""
+            SELECT c.code FROM qr_card_assignment_codes ac
+            JOIN qr_card_codes c ON c.id=ac.code_id
+            WHERE ac.assignment_id=? ORDER BY ac.position, ac.code_id
+        """, (row['assignment_id'],)).fetchall()
     if not codes:
         return None
-    title=html.escape(row["title"] or "Snapchat+")
-    duration=html.escape(row["duration"] or "")
-    capacity=html.escape(row["capacity"] or "")
+    title=html.escape(row['title'] or 'Snapchat+')
+    duration=html.escape(row['duration'] or '')
+    capacity=html.escape(row['capacity'] or '')
     code_blocks=[]
-    for i, item in enumerate(codes, 1):
-        safe_code=html.escape(item["code"] or "")
-        code_blocks.append(f'<div class="code"><span id="activation-code-{i}">{safe_code}</span><button onclick="copyCode({i})">نسخ الكود {i}</button></div>')
-    codes_html="".join(code_blocks)
-    video=""
-    video_path=row["video_path"] or ""
-    if video_path and os.path.isfile(video_path):
-        video='<section><h2>🎬 فيديو البطاقة</h2><video controls playsinline style="width:100%"><source src="/qr-media/'+html.escape(os.path.basename(video_path))+'" type="video/mp4"></video></section>'
-    return f'''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>SERADJ STORE | {title}</title><style>*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;background:radial-gradient(ellipse at top,#60420a,#080705 70%);color:white;font-family:Arial,Tahoma;padding:18px;display:flex;align-items:center;justify-content:center}}main{{width:min(100%,620px);background:linear-gradient(145deg,#17130b,#050505);border:2px solid #d6a817;border-radius:26px;padding:24px;box-shadow:0 0 26px #e3ae1b55}}.brand{{color:#ffd52a;text-align:center;font-weight:900;letter-spacing:2px}}h1{{text-align:center}}.sub{{text-align:center;color:#f4d56b}}.details{{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:22px 0}}.item{{background:#211a0b;border:1px solid #d4a51d;border-radius:16px;padding:18px 8px;text-align:center}}small{{display:block;color:#f3d66f;margin-bottom:8px}}.code{{display:flex;gap:10px;align-items:center;background:#090806;border:1px solid #9b761e;border-radius:13px;padding:14px;margin:10px 0}}.code span{{direction:ltr;overflow-wrap:anywhere;flex:1;font-weight:bold;font-size:18px;text-align:center;user-select:all}}button{{border:1px solid #f4d15a;border-radius:10px;background:linear-gradient(135deg,#f6d34b,#a97808);color:#171006;padding:11px 14px;font-weight:900}}footer{{text-align:center;color:#c5a64b;font-size:12px;margin-top:25px}}video{{border-radius:14px;margin-top:8px}}@media(max-width:390px){{.code{{flex-direction:column}}button{{width:100%}}}}</style></head><body><main><div class="brand">SERADJ STORE</div><h1>{title}</h1><div class="sub">✨ اشتراك مميز بمزايا أكثر ✨</div><div class="details"><div class="item"><small>📅 مدة الاشتراك</small><b>{duration}</b></div><div class="item"><small>💾 السعة</small><b>{capacity}</b></div></div>{video}<section><h2>🔐 أكواد التفعيل الخاصة بك ({len(codes)})</h2>{codes_html}</section><footer>Snapchat+ · بطاقة رقمية من SERADJ STORE</footer></main><script>function copyCode(n){{const t=document.getElementById('activation-code-'+n).innerText,b=document.querySelectorAll('button')[n-1];const done=()=>{{b.innerText='تم النسخ ✓';setTimeout(()=>b.innerText='نسخ الكود '+n,1800)}};if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(t).then(done).catch(()=>fallback(t,b));else fallback(t,b)}}function fallback(t,b){{const x=document.createElement('textarea');x.value=t;x.style.position='fixed';x.style.opacity='0';document.body.appendChild(x);x.select();try{{document.execCommand('copy');b.innerText='تم النسخ ✓'}}catch(e){{b.innerText='حدد الكود وانسخه'}}x.remove()}}</script></body></html>'''
+    for i,item in enumerate(codes,1):
+        safe_code=html.escape(item['code'] or '',quote=True)
+        code_blocks.append(f'<div class="code-row"><input id="activation-code-{i}" value="{safe_code}" readonly aria-label="كود التفعيل {i}"><button type="button" onclick="copyCode({i})">نسخ الكود {i}</button></div>')
+    codes_html=''.join(code_blocks)
+    if row['video_path'] and os.path.isfile(row['video_path']):
+        video_html='<div class="video-frame"><video controls playsinline preload="metadata"><source src="/qr-media/'+html.escape(os.path.basename(row['video_path']))+'" type="video/mp4">متصفحك لا يدعم تشغيل الفيديو.</video></div>'
+    else:
+        video_html='<div class="video-placeholder"><span class="play">▶</span><b>فيديو شرح تفعيل اشتراك Snapchat+</b><small>سيظهر الفيديو هنا عند إضافته من الإدارة</small></div>'
+    return f'''<!doctype html><html lang="ar" dir="rtl"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><meta name="theme-color" content="#090909"><title>Snapchat+ | SERADJ STORE</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;padding:22px 14px 30px;background:radial-gradient(ellipse at 50% -10%,#5b4307 0,#171207 30%,#070707 68%);color:#fff;font-family:Arial,Tahoma,sans-serif}}
+.wrap{{width:min(100%,560px);margin:0 auto}}.brand{{display:flex;justify-content:center;align-items:center;gap:10px;margin:0 auto 16px;color:#fff;font-size:clamp(21px,5vw,29px);font-weight:900;text-shadow:0 2px 12px #f5c51d66}}.ghost{{width:42px;height:42px;border-radius:13px;background:linear-gradient(145deg,#ffe65a,#eeb900);display:grid;place-items:center;box-shadow:0 0 18px #ffcf2f66;border:1px solid #ffe987;color:#080808;font-size:27px}}.plus{{color:#ffda24}}.intro{{text-align:center;color:#f8d85d;font-size:15px;font-weight:800;margin:0 0 18px}}
+.panel{{background:linear-gradient(150deg,#171717,#080808);border:1px solid #c99c1c;border-radius:24px;padding:18px;box-shadow:0 12px 36px #0009,0 0 22px #d9a71924;margin-bottom:16px}}h1{{font-size:21px;text-align:center;margin:2px 0 16px;color:#ffdf55}}h2{{font-size:17px;margin:0 0 13px;color:#ffe06a}}
+.details{{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}}.detail{{text-align:center;padding:12px 8px;border-radius:14px;background:#211a0b;border:1px solid #8d6c19}}.detail small{{display:block;color:#e7c65d;font-size:12px;margin-bottom:7px}}.detail b{{font-size:16px}}
+.video-frame{{width:min(100%,340px);aspect-ratio:9/16;margin:0 auto;border-radius:20px;overflow:hidden;background:#020617;border:2px solid #e0b72b;box-shadow:0 0 22px #e5b51f35}}.video-frame video{{width:100%;height:100%;display:block;object-fit:contain;background:#020617}}.video-placeholder{{width:min(100%,340px);aspect-ratio:9/16;margin:0 auto;border-radius:20px;border:2px dashed #a98623;background:linear-gradient(160deg,#151a2b,#050505);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:22px;color:#f8dc74}}.play{{width:68px;height:68px;border-radius:50%;display:grid;place-items:center;background:#f5ce24;color:#090909;font-size:28px;box-shadow:0 0 24px #e7c22c66}}.video-placeholder small{{color:#b8b8b8;line-height:1.7}}
+.code-area{{margin-top:18px}}.code-label{{display:flex;align-items:center;gap:9px;color:#ffe06a;font-weight:900;margin-bottom:12px}}.key{{font-size:22px}}.code-row{{display:flex;gap:8px;margin:9px 0;align-items:stretch}}.code-row input{{min-width:0;flex:1;border:1px solid #b68d20;border-radius:12px;background:#f4f2ec;color:#171717;padding:13px 10px;font-size:16px;font-weight:800;text-align:center;direction:ltr;letter-spacing:.3px}}button{{border:1px solid #ffe47b;border-radius:12px;background:linear-gradient(145deg,#ffe45b,#c99108);color:#171000;padding:0 14px;font-size:13px;font-weight:900;cursor:pointer;white-space:nowrap}}.support{{display:flex;align-items:center;justify-content:center;gap:13px;text-align:center;border:1px solid #d6ab24;border-radius:22px;padding:17px 14px;background:linear-gradient(145deg,#181818,#070707);box-shadow:0 0 20px #d6a91e20}}.support-icon{{font-size:27px;color:#ffdc3d}}.support p{{margin:0;font-size:15px;line-height:1.8;font-weight:800}}.support strong{{color:#ffda2f}}.foot{{text-align:center;color:#a58b43;font-size:11px;margin-top:14px}}@media(max-width:380px){{.panel{{padding:13px}}.code-row{{flex-direction:column}}.code-row button{{padding:12px}}.support p{{font-size:13px}}}}
+</style></head><body><main class="wrap"><header class="brand"><span class="ghost">👻</span><span>Snapchat<span class="plus">+</span></span></header><p class="intro">بطاقة تفعيل اشتراكك في سناب شات +</p>
+<section class="panel"><h1>{title}</h1><div class="details"><div class="detail"><small>📅 مدة الاشتراك</small><b>{duration}</b></div><div class="detail"><small>💾 السعة</small><b>{capacity}</b></div></div><h2>🎬 شاهد فيديو كيفية التفعيل</h2>{video_html}<div class="code-area"><div class="code-label"><span class="key">🔑</span><span>كود التفعيل الخاص بك</span></div>{codes_html}</div></section>
+<footer class="support"><span class="support-icon">◉</span><p>في حالة مواجهة مشكلة<br><strong>يرجى مراسلة منصة الشراء</strong></p></footer><div class="foot">Snapchat+ · بطاقة رقمية</div></main>
+<script>function copyCode(n){{const field=document.getElementById('activation-code-'+n),value=field.value,btn=field.parentElement.querySelector('button');function success(){{const old=btn.textContent;btn.textContent='تم النسخ ✓';setTimeout(()=>btn.textContent=old,1800)}}function fallback(){{field.focus();field.select();try{{document.execCommand('copy');success()}}catch(e){{btn.textContent='حدد الكود وانسخه'}}}}if(navigator.clipboard&&window.isSecureContext){{navigator.clipboard.writeText(value).then(success).catch(fallback)}}else fallback()}}</script></body></html>'''
 
 
 def start_qr_web_server():
