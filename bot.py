@@ -693,7 +693,13 @@ def _qr_card_page(token):
     for i,item in enumerate(codes,1):
         safe_code=html.escape(item['code'] or '',quote=True)
         code_class = html.escape(str(item['code_class'] or 'غير محددة'))
-        code_blocks.append(f'<div class="code-row"><small class="code-class">الفئة: {code_class}</small><input id="activation-code-{i}" value="{safe_code}" readonly aria-label="كود التفعيل {i}"><button type="button" onclick="copyCode({i})">نسخ الكود {i}</button></div>')
+        code_blocks.append(
+            f'<div class="code-row" data-code-index="{i}">'
+            f'<small class="code-class">الفئة: {code_class}</small>'
+            f'<button class="reveal-button" type="button" onclick="askReveal(this)">اضغط لرؤية الكود</button>'
+            f'<div class="revealed-code" hidden><code class="code-value" dir="ltr"></code>'
+            f'<button class="copy-button" type="button" onclick="copyCode(this)">نسخ الكود</button></div></div>'
+        )
     codes_html=''.join(code_blocks)
     if row['video_path'] and os.path.isfile(row['video_path']):
         # The media URL is scoped to this private QR token, never to a public filename.
@@ -715,11 +721,12 @@ def _qr_card_page(token):
 .panel{{background:linear-gradient(150deg,#171717,#080808);border:1px solid #c99c1c;border-radius:24px;padding:18px;box-shadow:0 12px 36px #0009,0 0 22px #d9a71924;margin-bottom:16px}}h1{{font-size:21px;text-align:center;margin:2px 0 16px;color:#ffdf55}}h2{{font-size:17px;margin:0 0 13px;color:#ffe06a}}
 .details{{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}}.detail{{text-align:center;padding:12px 8px;border-radius:14px;background:#211a0b;border:1px solid #8d6c19}}.detail small{{display:block;color:#e7c65d;font-size:12px;margin-bottom:7px}}.detail b{{font-size:16px}}
 .video-frame{{width:min(100%,340px);aspect-ratio:9/16;margin:0 auto;border-radius:20px;overflow:hidden;background:#020617;border:2px solid #e0b72b;box-shadow:0 0 22px #e5b51f35}}.video-frame video{{width:100%;height:100%;display:block;object-fit:contain;background:#020617}}.video-placeholder{{width:min(100%,340px);aspect-ratio:9/16;margin:0 auto;border-radius:20px;border:2px dashed #a98623;background:linear-gradient(160deg,#151a2b,#050505);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:22px;color:#f8dc74}}.play{{width:68px;height:68px;border-radius:50%;display:grid;place-items:center;background:#f5ce24;color:#090909;font-size:28px;box-shadow:0 0 24px #e7c22c66}}.video-placeholder small{{color:#b8b8b8;line-height:1.7}}
-.code-area{{margin-top:18px}}.code-label{{display:flex;align-items:center;gap:9px;color:#ffe06a;font-weight:900;margin-bottom:12px}}.key{{font-size:22px}}.code-row{{display:flex;gap:8px;margin:9px 0;align-items:stretch}}.code-row input{{min-width:0;flex:1;border:1px solid #b68d20;border-radius:12px;background:#f4f2ec;color:#171717;padding:13px 10px;font-size:16px;font-weight:800;text-align:center;direction:ltr;letter-spacing:.3px}}button{{border:1px solid #ffe47b;border-radius:12px;background:linear-gradient(145deg,#ffe45b,#c99108);color:#171000;padding:0 14px;font-size:13px;font-weight:900;cursor:pointer;white-space:nowrap}}.support{{display:flex;align-items:center;justify-content:center;gap:13px;text-align:center;border:1px solid #d6ab24;border-radius:22px;padding:17px 14px;background:linear-gradient(145deg,#181818,#070707);box-shadow:0 0 20px #d6a91e20}}.support-icon{{font-size:27px;color:#ffdc3d}}.support p{{margin:0;font-size:15px;line-height:1.8;font-weight:800}}.support strong{{color:#ffda2f}}.foot{{text-align:center;color:#a58b43;font-size:11px;margin-top:14px}}@media(max-width:380px){{.panel{{padding:13px}}.code-row{{flex-direction:column}}.code-row button{{padding:12px}}.support p{{font-size:13px}}}}
+.code-area{{margin-top:18px}}.code-label{{display:flex;align-items:center;gap:9px;color:#ffe06a;font-weight:900;margin-bottom:12px}}.key{{font-size:22px}}.code-row{{display:flex;flex-direction:column;gap:9px;margin:12px 0;padding:13px;border:1px solid #725817;border-radius:15px;background:#111}}.code-class{{color:#e7c65d;font-size:12px}}.code-row button{{min-height:44px}}.revealed-code{{display:flex;gap:8px;align-items:stretch}}.revealed-code[hidden]{{display:none}}.code-value{{min-width:0;flex:1;display:flex;align-items:center;justify-content:center;overflow-wrap:anywhere;border:1px solid #b68d20;border-radius:12px;background:#f4f2ec;color:#171717;padding:13px 10px;font-size:16px;font-weight:800;text-align:center;direction:ltr;letter-spacing:.3px}}button{{border:1px solid #ffe47b;border-radius:12px;background:linear-gradient(145deg,#ffe45b,#c99108);color:#171000;padding:0 14px;font-size:13px;font-weight:900;cursor:pointer;white-space:nowrap}}.confirm-backdrop{{position:fixed;inset:0;z-index:20;background:#000c;display:none;align-items:center;justify-content:center;padding:20px}}.confirm-backdrop.show{{display:flex}}.confirm-box{{width:min(100%,360px);padding:22px;border:1px solid #d5aa28;border-radius:20px;background:linear-gradient(150deg,#211a0b,#080808);text-align:center;box-shadow:0 15px 50px #000}}.confirm-box h3{{margin:0 0 12px;color:#ffdf55;font-size:19px}}.confirm-box p{{color:#fff;line-height:1.7;margin:0 0 18px}}.confirm-actions{{display:flex;gap:10px}}.confirm-actions button{{flex:1;min-height:45px}}.confirm-actions .cancel{{background:#292929;color:#fff;border-color:#666}}.support{{display:flex;align-items:center;justify-content:center;gap:13px;text-align:center;border:1px solid #d6ab24;border-radius:22px;padding:17px 14px;background:linear-gradient(145deg,#181818,#070707);box-shadow:0 0 20px #d6a91e20}}.support-icon{{font-size:27px;color:#ffdc3d}}.support p{{margin:0;font-size:15px;line-height:1.8;font-weight:800}}.support strong{{color:#ffda2f}}.foot{{text-align:center;color:#a58b43;font-size:11px;margin-top:14px}}@media(max-width:380px){{.panel{{padding:13px}}.code-row{{flex-direction:column}}.code-row button{{padding:12px}}.support p{{font-size:13px}}}}
 </style></head><body><main class="wrap"><header class="brand"><span class="ghost">👻</span><span>Snapchat<span class="plus">+</span></span></header><p class="intro">بطاقة تفعيل اشتراكك في سناب شات +</p>
 <section class="panel"><h1>{title}</h1><div class="details"><div class="detail"><small>📅 مدة الاشتراك</small><b>{duration}</b></div><div class="detail"><small>💾 السعة</small><b>{capacity}</b></div></div><h2>🎬 شاهد فيديو كيفية التفعيل</h2>{video_html}<div class="code-area"><div class="code-label"><span class="key">🔑</span><span>كود التفعيل الخاص بك</span></div>{codes_html}</div></section>
 <footer class="support"><span class="support-icon">◉</span><p>في حالة مواجهة مشكلة<br><strong>يرجى مراسلة منصة الشراء</strong></p></footer><div class="foot">Snapchat+ · بطاقة رقمية</div></main>
-<script>document.addEventListener('contextmenu',function(e){{if(e.target.closest('.video-frame'))e.preventDefault()}});document.addEventListener('dragstart',function(e){{if(e.target.closest('.video-frame'))e.preventDefault()}});function copyCode(n){{const field=document.getElementById('activation-code-'+n),value=field.value,btn=field.parentElement.querySelector('button');function success(){{const old=btn.textContent;btn.textContent='تم النسخ ✓';setTimeout(()=>btn.textContent=old,1800)}}function fallback(){{field.focus();field.select();try{{document.execCommand('copy');success()}}catch(e){{btn.textContent='حدد الكود وانسخه'}}}}if(navigator.clipboard&&window.isSecureContext){{navigator.clipboard.writeText(value).then(success).catch(fallback)}}else fallback()}}</script></body></html>'''
+<div class="confirm-backdrop" id="code-confirm" role="dialog" aria-modal="true" aria-labelledby="confirm-title"><div class="confirm-box"><h3 id="confirm-title">تأكيد إظهار الكود</h3><p>هل أنت متأكد أنك تريد إظهار كود التفعيل؟</p><div class="confirm-actions"><button type="button" onclick="confirmReveal()">نعم، إظهار الكود</button><button type="button" class="cancel" onclick="cancelReveal()">إلغاء</button></div></div></div>
+<script>let pendingCodeRow=null;document.addEventListener('contextmenu',function(e){{if(e.target.closest('.video-frame'))e.preventDefault()}});document.addEventListener('dragstart',function(e){{if(e.target.closest('.video-frame'))e.preventDefault()}});function askReveal(btn){{pendingCodeRow=btn.closest('.code-row');document.getElementById('code-confirm').classList.add('show')}}function cancelReveal(){{pendingCodeRow=null;document.getElementById('code-confirm').classList.remove('show')}}async function confirmReveal(){{if(!pendingCodeRow)return;const row=pendingCodeRow,btn=row.querySelector('.reveal-button');btn.disabled=true;btn.textContent='جارٍ التحقق...';try{{const response=await fetch('/qr-reveal/'+encodeURIComponent(window.location.pathname.split('/').pop())+'/'+row.dataset.codeIndex,{{method:'POST',cache:'no-store',headers:{{'X-Requested-With':'SERADJ-QR'}}}});if(!response.ok)throw new Error('reveal failed');const data=await response.json();if(!data||typeof data.code!=='string'||!data.code)throw new Error('invalid response');row.querySelector('.code-value').textContent=data.code;row.querySelector('.revealed-code').hidden=false;btn.hidden=true;document.getElementById('code-confirm').classList.remove('show');pendingCodeRow=null}}catch(e){{btn.disabled=false;btn.textContent='اضغط لرؤية الكود';alert('تعذر إظهار الكود. حدّث الصفحة وحاول مجدداً.')}}}}async function copyCode(btn){{const row=btn.closest('.code-row'),value=row.querySelector('.code-value').textContent;const done=()=>{{const old=btn.textContent;btn.textContent='تم النسخ ✓';setTimeout(()=>btn.textContent=old,1800)}};try{{if(navigator.clipboard&&window.isSecureContext){{await navigator.clipboard.writeText(value)}}else{{const temp=document.createElement('textarea');temp.value=value;temp.style.position='fixed';temp.style.opacity='0';document.body.appendChild(temp);temp.select();const ok=document.execCommand('copy');temp.remove();if(!ok)throw new Error('copy failed')}}done()}}catch(e){{btn.textContent='تعذر النسخ'}}}}</script></body></html>'''
 
 
 def start_qr_web_server():
@@ -795,6 +802,35 @@ def start_qr_web_server():
                 self._serve_private_video(path[len('/qr-media/'):], head_only=True)
             else:
                 self.send_error(404)
+
+        def do_POST(self):
+            path = unquote(self.path.split('?', 1)[0])
+            match = re.fullmatch(r'/qr-reveal/([A-Za-z0-9_-]{40,80})/([1-9][0-9]{0,2})', path)
+            if not match:
+                self.send_error(404); return
+            token, position_text = match.groups()
+            position = int(position_text)
+            with db() as conn:
+                row = conn.execute("""
+                    SELECT c.code FROM qr_card_assignments a
+                    JOIN qr_cards card ON card.id=a.card_id
+                    JOIN qr_card_assignment_codes ac ON ac.assignment_id=a.id
+                    JOIN qr_card_codes c ON c.id=ac.code_id
+                    WHERE a.token=? AND a.status='active' AND card.active=1
+                      AND ac.position=? LIMIT 1
+                """, (token, position)).fetchone()
+            if not row:
+                self.send_error(404); return
+            body = json.dumps({'code': row['code']}, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+            self.send_header('Pragma', 'no-cache')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_GET(self):
             path = unquote(self.path.split('?', 1)[0])
@@ -2326,6 +2362,49 @@ def init_db():
         ):
             conn.execute("INSERT OR IGNORE INTO qr_cards(slug,title,duration,capacity,price,created_at) VALUES(?,?,?,?,?,?)", (slug,title,duration,capacity,price,now_text()))
 
+        # Link the ordinary shop offers to their QR stock cards. Prices remain
+        # controlled from the same offer-pricing screen as every other app/game.
+        offer_cols = {r[1] for r in conn.execute("PRAGMA table_info(offers)").fetchall()}
+        if "qr_card_id" not in offer_cols:
+            conn.execute("ALTER TABLE offers ADD COLUMN qr_card_id INTEGER DEFAULT NULL")
+        order_cols_for_qr = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+        if "qr_assignment_id" not in order_cols_for_qr:
+            conn.execute("ALTER TABLE orders ADD COLUMN qr_assignment_id INTEGER DEFAULT NULL")
+        if "qr_purchase_key" not in order_cols_for_qr:
+            conn.execute("ALTER TABLE orders ADD COLUMN qr_purchase_key TEXT DEFAULT ''")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_qr_purchase_key ON orders(qr_purchase_key) WHERE qr_purchase_key IS NOT NULL AND qr_purchase_key<>''")
+
+        snap_game = conn.execute("SELECT id FROM games WHERE lower(trim(name)) IN ('snapchat+','snapchat plus') ORDER BY id LIMIT 1").fetchone()
+        if snap_game:
+            snap_game_id = int(snap_game["id"])
+            conn.execute("UPDATE games SET category='app', recharge_method='none', platform_mode='none' WHERE id=?", (snap_game_id,))
+            qr_cards = conn.execute("SELECT id,slug,duration,capacity,price FROM qr_cards WHERE slug IN ('snapplus-12m','snapplus-1m')").fetchall()
+            for card in qr_cards:
+                label = f"{card['duration']} ({card['capacity']})"
+                existing = conn.execute("SELECT id FROM offers WHERE game_id=? AND qr_card_id=? LIMIT 1", (snap_game_id, int(card['id']))).fetchone()
+                if existing:
+                    continue
+                # Keep any pre-existing manually-created Snapchat offers intact.
+                conn.execute(
+                    "INSERT INTO offers (game_id,recharge_method_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,active,sort_order,qr_card_id) VALUES (?,NULL,?,?,?,?,?,?,?,?)",
+                    (snap_game_id, label, int(card['price']), int(card['price']), int(card['price']), int(card['price']), 1, 1 if card['slug']=='snapplus-1m' else 2, int(card['id']))
+                )
+            conn.execute("UPDATE qr_cards SET price=(SELECT price_baridi FROM offers WHERE offers.qr_card_id=qr_cards.id ORDER BY offers.id LIMIT 1) WHERE EXISTS(SELECT 1 FROM offers WHERE offers.qr_card_id=qr_cards.id)")
+            conn.executescript("""
+                CREATE TRIGGER IF NOT EXISTS trg_qr_offer_price_update
+                AFTER UPDATE OF price_baridi ON offers
+                WHEN NEW.qr_card_id IS NOT NULL
+                BEGIN
+                    UPDATE qr_cards SET price=NEW.price_baridi WHERE id=NEW.qr_card_id;
+                END;
+                CREATE TRIGGER IF NOT EXISTS trg_qr_offer_price_insert
+                AFTER INSERT ON offers
+                WHEN NEW.qr_card_id IS NOT NULL
+                BEGIN
+                    UPDATE qr_cards SET price=NEW.price_baridi WHERE id=NEW.qr_card_id;
+                END;
+            """)
+
         # Safe additive migrations for an existing production database.
         order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
         for column, definition in {
@@ -3363,6 +3442,12 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
     game_category = (game["category"] if "category" in game.keys() else "game") or "game"
     category_back = "back_apps" if game_category == "app" else "back_games"
     mode = game["platform_mode"] if "platform_mode" in game.keys() else "none"
+    is_snap_qr_game = (game["name"] or "").strip().lower() in ("snapchat+", "snapchat plus")
+    with db() as conn:
+        linked_qr_offer = conn.execute("SELECT 1 FROM offers WHERE game_id=? AND qr_card_id IS NOT NULL LIMIT 1", (game_id,)).fetchone()
+    is_snap_qr_game = bool(is_snap_qr_game or linked_qr_offer)
+    if is_snap_qr_game:
+        mode = "none"
     if mode == "both" and platform is None:
         await edit_query_message(query, 
             f"📱 اختر نوع الهاتف لخدمة {game['name']}: ",
@@ -3380,16 +3465,23 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
 
     with db() as conn:
         methods = conn.execute("SELECT * FROM recharge_methods WHERE game_id=? AND active=1 ORDER BY id", (game_id,)).fetchall()
+        if is_snap_qr_game:
+            methods = []
     if recharge_method_id is None and methods:
         buttons = [[InlineKeyboardButton(f"🔀 {m['title']}", callback_data=f"recharge_select:{game_id}:{m['id']}:{platform or 'none'}")] for m in methods]
         buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data=category_back)])
         await edit_query_message(query, f"{game['emoji']} {game['name']}\n\nاختر طريقة الشحن:", reply_markup=InlineKeyboardMarkup(buttons))
         return
     selected_method = next((m for m in methods if int(m["id"]) == int(recharge_method_id)), None) if recharge_method_id is not None else (methods[0] if methods else None)
-    if not selected_method:
-        await edit_query_message(query, "لا توجد طريقة شحن مفعلة لهذه الخدمة."); return
-    context_method_id = int(selected_method["id"])
-    offers = [o for o in get_offers(game_id) if o["recharge_method_id"] is not None and int(o["recharge_method_id"]) == context_method_id]
+    if is_snap_qr_game:
+        selected_method = None
+        offers = [o for o in get_offers(game_id) if "qr_card_id" in o.keys() and o["qr_card_id"] is not None]
+        context_method_id = None
+    else:
+        if not selected_method:
+            await edit_query_message(query, "لا توجد طريقة شحن مفعلة لهذه الخدمة."); return
+        context_method_id = int(selected_method["id"])
+        offers = [o for o in get_offers(game_id) if o["recharge_method_id"] is not None and int(o["recharge_method_id"]) == context_method_id]
     if platform == "android":
         offers = [o for o in offers if int(o["android_active"] or 0)]
     elif platform == "ios":
@@ -3441,8 +3533,7 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
     await edit_query_message(query, 
         f"{game['emoji']} {game['name']}\n\n"
         f"{description + chr(10) + chr(10) if description else ''}"
-        f"📱 الجهاز: {'Android' if platform == 'android' else 'iPhone (iOS)' if platform == 'ios' else 'غير مطلوب'}\n"
-        + ("اختر طريقة عرض الأسعار من الأزرار أعلاه؛ ستظهر أسعار الطريقة المختارة فقط.\n" if price_mode == "choose" else "اختر العرض المناسب من الأسعار المعروضة فقط.\n")
+        + ("اختر العرض المناسب من عروض Snapchat+ المتاحة.\n" if is_snap_qr_game else f"📱 الجهاز: {'Android' if platform == 'android' else 'iPhone (iOS)' if platform == 'ios' else 'غير مطلوب'}\n" + ("اختر طريقة عرض الأسعار من الأزرار أعلاه؛ ستظهر أسعار الطريقة المختارة فقط.\n" if price_mode == "choose" else "اختر العرض المناسب من الأسعار المعروضة فقط.\n"))
         + f"الأسعار حسب فئتك ({'تاجر' if is_trader(user_id) else 'زبون عادي'}).",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
@@ -3474,6 +3565,22 @@ async def open_offer(query, game_id, offer_id, platform=None, context=None, pric
     buttons = []
     da_price = wallet_offer_price(offer, user_id, "DA")
     usd_price = wallet_offer_price(offer, user_id, "USD")
+    if "qr_card_id" in offer.keys() and offer["qr_card_id"] is not None:
+        buttons = [
+            [InlineKeyboardButton(f"💰 الدفع من محفظة الدينار — {da_price} DA", callback_data=f"pay:{game_id}:{offer_id}:balance")],
+            [InlineKeyboardButton(f"💵 الدفع من محفظة الدولار — {usd_price:.2f} USD", callback_data=f"pay:{game_id}:{offer_id}:balance_usd")],
+            [InlineKeyboardButton("🔙 رجوع لعروض Snapchat+", callback_data=f"game_back:{game_id}:none")],
+        ]
+        if context is not None:
+            context.user_data["use_points_for_order"] = False
+        await edit_query_message(query,
+            "👻 <b>Snapchat+</b>\n\n"
+            f"📦 العرض: {offer['name']}\n"
+            f"💰 السعر: {da_price} DA / {usd_price:.2f} USD\n\n"
+            "بعد اختيار المحفظة ستظهر لك خطوة تأكيد قبل الخصم، ثم يصلك QR مباشرة.",
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons)
+        )
+        return
     buttons.extend([
         [InlineKeyboardButton(f"💰 الدفع من محفظة الدينار — {da_price} DA", callback_data=f"pay:{game_id}:{offer_id}:balance")],
         [InlineKeyboardButton(f"💵 الدفع من محفظة الدولار — {usd_price:.2f} USD", callback_data=f"pay:{game_id}:{offer_id}:balance_usd")],
@@ -3816,7 +3923,31 @@ async def select_payment(
         "currency": currency if method.startswith("custom_") or method in ("balance", "balance_usd", "trader_wallet") else "DA",
         "wallet_currency": currency if method in ("balance", "balance_usd", "trader_wallet") else "DA",
         "platform": context.user_data.get("selected_platform", ""),
+        "qr_card_id": int(offer["qr_card_id"]) if "qr_card_id" in offer.keys() and offer["qr_card_id"] is not None else None,
+        "qr_purchase_key": secrets.token_urlsafe(18) if "qr_card_id" in offer.keys() and offer["qr_card_id"] is not None else "",
     }
+    if context.user_data["order_draft"].get("qr_card_id"):
+        with db() as conn:
+            qr_card = conn.execute("SELECT duration,capacity,active FROM qr_cards WHERE id=?", (context.user_data["order_draft"]["qr_card_id"],)).fetchone()
+        if not qr_card or not int(qr_card["active"] or 0):
+            context.user_data.pop("order_draft", None)
+            await edit_query_message(query, "❌ هذا العرض متوقف حالياً.")
+            return
+        await edit_query_message(query,
+            "🧾 <b>تأكيد طلب Snapchat+</b>\n\n"
+            f"📦 العرض: {offer['name']}\n"
+            f"💾 السعة: {qr_card['capacity']}\n"
+            f"📅 المدة: {qr_card['duration']}\n"
+            f"💰 المبلغ الذي سيُخصم: {price} {currency}\n"
+            f"💳 المحفظة: {currency}\n\n"
+            "هل تؤكد الطلب؟ بعد التأكيد سيُخصم المبلغ ويصلك QR مباشرة.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ تأكيد الطلب والخصم", callback_data=f"qr_buy_confirm:{context.user_data['order_draft']['qr_purchase_key']}")],
+                [InlineKeyboardButton("❌ إلغاء", callback_data=f"qr_buy_cancel:{context.user_data['order_draft']['qr_purchase_key']}")],
+            ])
+        )
+        return
     await _begin_cart_timer(context, query.from_user.id)
 
     with db() as conn:
@@ -3854,6 +3985,111 @@ async def select_payment(
     )
 
 
+# ====== تسليم Snapchat+ QR بعد الخصم من المحفظة ======
+async def create_qr_wallet_order(message, context, user, draft):
+    """Atomically charge the wallet, reserve the correct QR codes, and deliver the private QR."""
+    card_id = int(draft.get("qr_card_id") or 0)
+    currency = str(draft.get("wallet_currency", "DA")).upper()
+    price = float(draft["price"]) if currency == "USD" else int(draft["price"])
+    if not card_id or currency not in ("DA", "USD"):
+        await message.reply_text("❌ بيانات طلب Snapchat+ غير صحيحة. أعد اختيار العرض.")
+        return False
+    if not PUBLIC_BASE_URL:
+        await message.reply_text("❌ خدمة QR غير مهيأة حالياً. لم يتم خصم أي مبلغ؛ تواصل مع الإدارة.")
+        return False
+
+    token = secrets.token_urlsafe(36)
+    wallet_col = "balance_usd" if currency == "USD" else "balance"
+    try:
+        with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            card = conn.execute("SELECT * FROM qr_cards WHERE id=? AND active=1", (card_id,)).fetchone()
+            if not card:
+                conn.rollback()
+                await message.reply_text("❌ هذا العرض متوقف حالياً. لم يتم خصم أي مبلغ.")
+                return False
+
+            available_sql = """SELECT c.id,c.code_class FROM qr_card_codes c
+                WHERE c.card_id=? AND c.code_class IN ('100','200') AND length(c.code)=16
+                AND NOT EXISTS(SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=c.id)
+                AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id)"""
+            if "12" in str(card["duration"]):
+                stock = conn.execute(available_sql + " AND c.code_class='200' ORDER BY c.id LIMIT 1", (card_id,)).fetchall()
+                stock += conn.execute(available_sql + " AND c.code_class='100' ORDER BY c.id LIMIT 1", (card_id,)).fetchall()
+                if len(stock) != 2:
+                    conn.rollback()
+                    await message.reply_text("❌ مخزون عرض 12 شهر غير مكتمل. يلزم كود من فئة 200 وكود من فئة 100. لم يتم خصم أي مبلغ.")
+                    return False
+            else:
+                stock = conn.execute(available_sql + " ORDER BY CASE c.code_class WHEN '100' THEN 0 ELSE 1 END,c.id LIMIT 1", (card_id,)).fetchall()
+                if len(stock) != 1:
+                    conn.rollback()
+                    await message.reply_text("❌ هذا العرض غير متوفر حالياً بسبب نفاد الأكواد. لم يتم خصم أي مبلغ.")
+                    return False
+
+            wallet = conn.execute(f"SELECT {wallet_col} AS bal FROM users WHERE user_id=?", (user.id,)).fetchone()
+            balance = float(wallet["bal"] or 0) if wallet else 0.0
+            if balance < float(price):
+                conn.rollback()
+                await message.reply_text(f"❌ رصيد محفظة {currency} غير كافٍ. السعر: {price} {currency} | رصيدك: {balance:g} {currency}")
+                return False
+
+            conn.execute(f"UPDATE users SET {wallet_col}={wallet_col}-? WHERE user_id=?", (price, user.id))
+            account = conn.execute("SELECT account_type FROM users WHERE user_id=?", (user.id,)).fetchone()
+            reward_points = float(price) * (0.5 if account and account["account_type"] == "trader" else 1.0)
+            if currency == "USD":
+                conn.execute("UPDATE users SET points_usd=COALESCE(points_usd,0)+? WHERE user_id=?", (reward_points, user.id))
+            else:
+                conn.execute("UPDATE users SET points_da=COALESCE(points_da,0)+? WHERE user_id=?", (reward_points, user.id))
+            order_cur = conn.execute(
+                "INSERT INTO orders (user_id,game_id,offer_id,player_id,payment_method,price,currency,status,created_at,points_awarded,points_used,platform,wallet_charged,qr_assignment_id,qr_purchase_key) VALUES (?,?,?,?,?,?,?,'completed',?,1,0,'',1,NULL,?)",
+                (user.id, draft["game_id"], draft["offer_id"], "بطاقة QR Snapchat+", draft.get("method", f"محفظة {currency}"), price, currency, now_text(), draft.get("qr_purchase_key") or secrets.token_urlsafe(18))
+            )
+            order_id = int(order_cur.lastrowid)
+            assign_cur = conn.execute(
+                "INSERT INTO qr_card_assignments(card_id,code_id,token,user_id,status,assigned_at) VALUES(?,?,?,?, 'active', ?)",
+                (card_id, int(stock[0]["id"]), token, int(user.id), now_text())
+            )
+            assignment_id = int(assign_cur.lastrowid)
+            conn.executemany(
+                "INSERT INTO qr_card_assignment_codes(assignment_id,code_id,position) VALUES(?,?,?)",
+                [(assignment_id, int(item["id"]), index) for index, item in enumerate(stock, 1)]
+            )
+            conn.execute("UPDATE orders SET qr_assignment_id=? WHERE id=?", (assignment_id, order_id))
+            conn.commit()
+
+        url = PUBLIC_BASE_URL.rstrip("/") + "/qr/" + token
+        caption = (
+            "🎉 تم تأكيد طلب Snapchat+ بنجاح!\n\n"
+            f"📦 العرض: {card['duration']} — {card['capacity']}\n"
+            f"🧾 رقم الطلب: #{order_id}\n"
+            f"💰 المبلغ المخصوم: {price:g} {currency}\n\n"
+            "افتح رمز QR أو الرابط لعرض أكواد التفعيل الخاصة بك."
+        )
+        sent_qr = False
+        try:
+            import qrcode
+            qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_H, box_size=10, border=3)
+            qr.add_data(url); qr.make(fit=True)
+            bio = io.BytesIO(); qr.make_image(fill_color="black", back_color="white").save(bio, format="PNG"); bio.seek(0)
+            await message.reply_photo(photo=bio, caption=caption)
+            sent_qr = True
+        except Exception:
+            logger.exception("Snapchat+ QR image generation/delivery failed")
+        if not sent_qr:
+            await message.reply_text(caption)
+        await message.reply_text(f"🔗 رابط بطاقة Snapchat+ الخاصة بك:\n{url}\n\nاحتفظ بالرابط ولا تشاركه مع أي شخص.", reply_markup=main_keyboard(user.id))
+
+        # Clear any stale checkout state after successful instant fulfillment.
+        for key in ("order_draft", "pending_player_id", "awaiting_player_id", "awaiting_login_email", "awaiting_login_password", "pending_login_email", "awaiting_payment_receipt", "cart_checkout_active", "cart_checkout_token"):
+            context.user_data.pop(key, None)
+        return True
+    except Exception:
+        logger.exception("Snapchat+ wallet QR fulfillment failed")
+        await message.reply_text("❌ حدث خطأ أثناء تسليم QR. إذا تم خصم الرصيد، تواصل مع الإدارة فوراً برقم حسابك حتى نراجع الطلب.")
+        return False
+
+
 # ====== إنشاء طلب مدفوع من المحفظة ======
 async def create_wallet_order(message, context, player_id, user=None):
     user = user or message.from_user
@@ -3864,6 +4100,9 @@ async def create_wallet_order(message, context, player_id, user=None):
     draft = context.user_data.get("order_draft")
     if not draft:
         await message.reply_text("❌ انتهت جلسة الطلب. ابدأ من جديد.")
+        return
+    if draft.get("qr_card_id"):
+        await create_qr_wallet_order(message, context, user, draft)
         return
     wallet_ccy = str(draft.get("wallet_currency", "DA")).upper()
     price = float(draft["price"]) if wallet_ccy == "USD" else int(draft["price"])
@@ -5139,6 +5378,27 @@ async def callback_handler(update, context):
     # a group/admin terminal order action is normalized to status:... below.
     group_order_terminal_action = False
 
+    if data.startswith("qr_buy_confirm:"):
+        purchase_key = data.split(":", 1)[1]
+        draft = context.user_data.get("order_draft") or {}
+        if (not draft.get("qr_card_id") or draft.get("payment_type") not in ("balance", "balance_usd", "trader_wallet")
+                or not secrets.compare_digest(str(draft.get("qr_purchase_key", "")), purchase_key)):
+            await query.answer("انتهت صلاحية الطلب. أعد اختيار العرض.", show_alert=True)
+            return
+        await query.answer("جارٍ تأكيد الطلب...")
+        await create_wallet_order(query.message, context, "", user=query.from_user)
+        return
+    if data.startswith("qr_buy_cancel:"):
+        purchase_key = data.split(":", 1)[1]
+        draft = context.user_data.get("order_draft") or {}
+        if draft.get("qr_card_id") and secrets.compare_digest(str(draft.get("qr_purchase_key", "")), purchase_key):
+            context.user_data.pop("order_draft", None)
+            await query.answer("تم إلغاء الطلب.")
+            await edit_query_message(query, "❌ تم إلغاء طلب Snapchat+. لم يتم خصم أي مبلغ.")
+        else:
+            await query.answer("هذا الطلب انتهت صلاحيته.", show_alert=True)
+        return
+
     if data.startswith("qrcard:"):
         if not is_admin(user_id):
             await query.answer("هذا القسم خاص بالإدارة.", show_alert=True); return
@@ -5203,11 +5463,18 @@ async def callback_handler(update, context):
             with db() as conn:
                 total = int(conn.execute("SELECT COUNT(*) FROM qr_card_codes WHERE card_id=?", (cid,)).fetchone()[0])
                 rows = conn.execute("""SELECT c.id,c.code,c.code_class,
-                    CASE WHEN EXISTS(SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=c.id) THEN
-                        COALESCE((SELECT a.status FROM qr_card_assignment_codes ac JOIN qr_card_assignments a ON a.id=ac.assignment_id WHERE ac.code_id=c.id LIMIT 1),'مخصص')
-                    ELSE 'متاح' END AS state,
-                    (SELECT a.user_id FROM qr_card_assignment_codes ac JOIN qr_card_assignments a ON a.id=ac.assignment_id WHERE ac.code_id=c.id LIMIT 1) AS customer
-                    FROM qr_card_codes c WHERE c.card_id=? ORDER BY c.id DESC LIMIT ? OFFSET ?""", (cid,cid,page_size,page*page_size)).fetchall()
+                    CASE
+                        WHEN EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id)
+                            THEN COALESCE((SELECT a.status FROM qr_card_assignments a WHERE a.code_id=c.id ORDER BY a.id DESC LIMIT 1),'مخصص')
+                        WHEN EXISTS(SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=c.id)
+                            THEN COALESCE((SELECT a.status FROM qr_card_assignment_codes ac JOIN qr_card_assignments a ON a.id=ac.assignment_id WHERE ac.code_id=c.id ORDER BY a.id DESC LIMIT 1),'مخصص')
+                        ELSE 'متاح' END AS state,
+                    COALESCE(
+                        (SELECT a.user_id FROM qr_card_assignments a WHERE a.code_id=c.id ORDER BY a.id DESC LIMIT 1),
+                        (SELECT a.user_id FROM qr_card_assignment_codes ac JOIN qr_card_assignments a ON a.id=ac.assignment_id WHERE ac.code_id=c.id ORDER BY a.id DESC LIMIT 1)
+                    ) AS customer
+                    FROM qr_card_codes c WHERE c.card_id=? ORDER BY c.id DESC LIMIT ? OFFSET ?
+""", (cid,page_size,page*page_size)).fetchall()
             lines = [f"🗂️ سجل الأكواد — صفحة {page+1} | الإجمالي: {total}", ""]
             kb=[]
             for r in rows:
@@ -5252,8 +5519,11 @@ async def callback_handler(update, context):
             with db() as conn: rows = conn.execute("SELECT c.id,c.code,c.code_class FROM qr_card_codes c WHERE c.card_id=? AND NOT EXISTS (SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=c.id) AND NOT EXISTS (SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id) ORDER BY c.id", (int(parts[2]),)).fetchall()
             await query.answer(); await query.message.reply_text("🔐 الأكواد المتاحة فقط (المخصصة مخفية):\n\n" + ("\n".join(f"{r['id']}. [فئة {r['code_class'] or 'غير محددة'}] {r['code']}" for r in rows) or "لا توجد أكواد متاحة.")[:3800]); return
         if action == "toggle" and len(parts) == 3:
-            with db() as conn: conn.execute("UPDATE qr_cards SET active=CASE active WHEN 1 THEN 0 ELSE 1 END WHERE id=?", (int(parts[2]),))
-            await query.answer("تم تحديث حالة البطاقة."); await query.message.reply_text("🎟️ إدارة بطاقات QR:", reply_markup=qr_card_keyboard()); return
+            cid = int(parts[2])
+            with db() as conn:
+                conn.execute("UPDATE qr_cards SET active=CASE active WHEN 1 THEN 0 ELSE 1 END WHERE id=?", (cid,))
+                conn.execute("UPDATE offers SET active=(SELECT active FROM qr_cards WHERE id=?) WHERE qr_card_id=?", (cid, cid))
+            await query.answer("تم تحديث حالة البطاقة والعرض المرتبط بها."); await query.message.reply_text("🎟️ إدارة بطاقات QR:", reply_markup=qr_card_keyboard()); return
         if action == "qr" and len(parts) == 3:
             await query.answer("الـQR العام متوقف للحماية. خصص كوداً لزبون لإنشاء QR خاص.", show_alert=True); return
 
@@ -7752,9 +8022,11 @@ async def callback_handler(update, context):
             )
 
             row = conn.execute(
-                "SELECT game_id FROM offers WHERE id = ?",
+                "SELECT game_id,qr_card_id,active FROM offers WHERE id = ?",
                 (offer_id,),
             ).fetchone()
+            if row and row["qr_card_id"] is not None:
+                conn.execute("UPDATE qr_cards SET active=? WHERE id=?", (int(row["active"] or 0), int(row["qr_card_id"])))
 
         if row:
             await admin_offer_manage(query, offer_id)
