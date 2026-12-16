@@ -2499,10 +2499,10 @@ def get_game(game_id):
 
 
 def conn_qr_card_is_standard_snap(qr_card_id):
-    """Subscriber-visible Snapchat QR offers: one month and twelve months only."""
+    """Subscriber-visible Snapchat QR offers, including regular and gift durations."""
     with db() as conn:
         row = conn.execute(
-            "SELECT 1 FROM qr_cards WHERE id=? AND slug IN ('snapplus-1m','snapplus-12m') AND active=1",
+            "SELECT 1 FROM qr_cards WHERE id=? AND active=1",
             (int(qr_card_id),),
         ).fetchone()
     return bool(row)
