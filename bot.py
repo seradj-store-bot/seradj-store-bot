@@ -3484,11 +3484,16 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
         return
     selected_method = next((m for m in methods if int(m["id"]) == int(recharge_method_id)), None) if recharge_method_id is not None else (methods[0] if methods else None)
     if is_snap_qr_game:
+        # Snapchat+ contains two independent product types:
+        # QR-card subscriptions and regular gift subscriptions.
+        # Show every active Snapchat+ offer; QR fulfillment is selected later
+        # only for offers that actually have qr_card_id.
         selected_method = None
+        offers = get_offers(game_id)
         offers = [
-            o for o in get_offers(game_id)
-            if "qr_card_id" in o.keys() and o["qr_card_id"] is not None
-            and conn_qr_card_is_standard_snap(o["qr_card_id"])
+            o for o in offers
+            if ("qr_card_id" not in o.keys() or o["qr_card_id"] is None
+                or conn_qr_card_is_standard_snap(o["qr_card_id"]))
         ]
         context_method_id = None
     else:
@@ -3569,6 +3574,7 @@ async def open_offer(query, game_id, offer_id, platform=None, context=None, pric
             "❌ هذا العرض غير متاح."
         )
         return
+    is_snap_qr_game = (game["name"] or "").strip().lower() in ("snapchat+", "snapchat plus")
     if platform == "android" and not int(offer["android_active"] or 0):
         await edit_query_message(query, "❌ هذا العرض غير متوفر على Android.")
         return
@@ -3598,14 +3604,20 @@ async def open_offer(query, game_id, offer_id, platform=None, context=None, pric
     buttons.extend([
         [InlineKeyboardButton(f"💰 الدفع من محفظة الدينار — {da_price} DA", callback_data=f"pay:{game_id}:{offer_id}:balance")],
         [InlineKeyboardButton(f"💵 الدفع من محفظة الدولار — {usd_price:.2f} USD", callback_data=f"pay:{game_id}:{offer_id}:balance_usd")],
-        [InlineKeyboardButton("🛒 إضافة إلى السلة", callback_data=f"cart_add:{game_id}:{offer_id}:{platform or 'none'}:wallet_da")],
-        [InlineKeyboardButton("🛒 عرض السلة", callback_data="cart_view")],
-        [InlineKeyboardButton("🔙 رجوع للعروض", callback_data=f"recharge_select:{game_id}:{int(offer['recharge_method_id'])}:{platform or 'none'}")],
     ])
+    if is_snap_qr_game:
+        buttons.append([InlineKeyboardButton("🔙 رجوع لعروض Snapchat+", callback_data=f"game_back:{game_id}:none")])
+    else:
+        buttons.extend([
+            [InlineKeyboardButton("🛒 إضافة إلى السلة", callback_data=f"cart_add:{game_id}:{offer_id}:{platform or 'none'}:wallet_da")],
+            [InlineKeyboardButton("🛒 عرض السلة", callback_data="cart_view")],
+            [InlineKeyboardButton("🔙 رجوع للعروض", callback_data=f"recharge_select:{game_id}:{int(offer['recharge_method_id'])}:{platform or 'none'}")],
+        ])
     wallet_price = int(offer_price(offer, "baridi", user_id))
     buttons[0] = [InlineKeyboardButton(f"💰 الدفع من محفظة الدينار — {wallet_price} DA", callback_data=f"pay:{game_id}:{offer_id}:balance")]
     buttons[1] = [InlineKeyboardButton(f"💵 الدفع من محفظة الدولار — {usd_price:.2f} USD", callback_data=f"pay:{game_id}:{offer_id}:balance_usd")]
-    buttons.append([InlineKeyboardButton("🔙 رجوع للعروض", callback_data=f"recharge_select:{game_id}:{int(offer['recharge_method_id'])}:{platform or 'none'}")])
+    if not is_snap_qr_game:
+        buttons.append([InlineKeyboardButton("🔙 رجوع للعروض", callback_data=f"recharge_select:{game_id}:{int(offer['recharge_method_id'])}:{platform or 'none'}")])
     if context is not None:
         context.user_data["use_points_for_order"] = False
     await edit_query_message(query, 
