@@ -4010,10 +4010,11 @@ async def create_qr_wallet_order(message, context, user, draft):
                 return False
 
             available_sql = """SELECT c.id,c.code_class FROM qr_card_codes c
-                WHERE c.card_id=? AND c.code_class IN ('100','200') AND length(c.code)=16
+                WHERE c.card_id=? AND length(c.code)=16
                 AND NOT EXISTS(SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=c.id)
                 AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id)"""
-            if "12" in str(card["duration"]):
+            is_12m = "12" in str(card["duration"])
+            if is_12m:
                 stock = conn.execute(available_sql + " AND c.code_class='200' ORDER BY c.id LIMIT 1", (card_id,)).fetchall()
                 stock += conn.execute(available_sql + " AND c.code_class='100' ORDER BY c.id LIMIT 1", (card_id,)).fetchall()
                 if len(stock) != 2:
@@ -4021,10 +4022,10 @@ async def create_qr_wallet_order(message, context, user, draft):
                     await message.reply_text("❌ مخزون عرض 12 شهر غير مكتمل. يلزم كود من فئة 200 وكود من فئة 100. لم يتم خصم أي مبلغ.")
                     return False
             else:
-                stock = conn.execute(available_sql + " ORDER BY CASE c.code_class WHEN '100' THEN 0 ELSE 1 END,c.id LIMIT 1", (card_id,)).fetchall()
+                stock = conn.execute(available_sql + " AND c.code_class='48' ORDER BY c.id LIMIT 1", (card_id,)).fetchall()
                 if len(stock) != 1:
                     conn.rollback()
-                    await message.reply_text("❌ هذا العرض غير متوفر حالياً بسبب نفاد الأكواد. لم يتم خصم أي مبلغ.")
+                    await message.reply_text("❌ مخزون عرض شهر واحد غير متوفر. يلزم كود صالح من الفئة 48 (16 رمزاً). لم يتم خصم أي مبلغ.")
                     return False
 
             wallet = conn.execute(f"SELECT {wallet_col} AS bal FROM users WHERE user_id=?", (user.id,)).fetchone()
@@ -5526,29 +5527,44 @@ async def callback_handler(update, context):
             await query.answer(); await edit_query_message(query,"\n\n".join(lines),reply_markup=InlineKeyboardMarkup(kb)); return
         if action == "classold" and len(parts) == 4:
             code_id,cid=int(parts[2]),int(parts[3])
+            with db() as conn:
+                card_info = conn.execute("SELECT duration FROM qr_cards WHERE id=?", (cid,)).fetchone()
+            allowed_classes = ("100", "200") if card_info and "12" in str(card_info["duration"]) else ("48",)
             context.user_data['qr_class_old_id']=code_id
             await query.answer()
-            await query.message.reply_text(f"اختر فئة الكود #{code_id}:",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("فئة 100",callback_data=f"qrcard:setold:{code_id}:100:{cid}")],[InlineKeyboardButton("فئة 200",callback_data=f"qrcard:setold:{code_id}:200:{cid}")]])); return
+            buttons = [[InlineKeyboardButton(f"فئة {value}", callback_data=f"qrcard:setold:{code_id}:{value}:{cid}")] for value in allowed_classes]
+            await query.message.reply_text(f"اختر فئة الكود #{code_id}:",reply_markup=InlineKeyboardMarkup(buttons)); return
         if action == "setold" and len(parts) == 5:
             code_id, code_class, cid = int(parts[2]), parts[3], int(parts[4])
-            if code_class not in ('100','200'):
-                await query.answer("فئة غير صالحة",show_alert=True); return
+            with db() as conn:
+                card_info = conn.execute("SELECT duration FROM qr_cards WHERE id=?", (cid,)).fetchone()
+            allowed_classes = ("100", "200") if card_info and "12" in str(card_info["duration"]) else ("48",)
+            if code_class not in allowed_classes:
+                await query.answer("فئة غير صالحة لهذا العرض",show_alert=True); return
             with db() as conn: conn.execute("UPDATE qr_card_codes SET code_class=? WHERE id=? AND card_id=?",(code_class,code_id,cid))
             await query.answer("تم حفظ الفئة.",show_alert=True)
             await query.message.reply_text("تم تحديث التصنيف. تقدر تواصل من سجل الأكواد.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("فتح سجل الأكواد",callback_data=f"qrcard:allcodes:{cid}:0")]])); return
         if action in ("addcode", "addvideo") and len(parts) == 3:
             await query.answer()
             if action == "addcode":
-                context.user_data["qr_admin_step"] = {"step":"code_class", "card_id":int(parts[2])}
-                await query.message.reply_text("اختار فئة كود التفعيل قبل إضافته:",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("فئة 100",callback_data=f"qrcard:newclass:{parts[2]}:100")],[InlineKeyboardButton("فئة 200",callback_data=f"qrcard:newclass:{parts[2]}:200")]]))
+                card_id = int(parts[2])
+                with db() as conn:
+                    card_info = conn.execute("SELECT duration FROM qr_cards WHERE id=?", (card_id,)).fetchone()
+                allowed_classes = ("100", "200") if card_info and "12" in str(card_info["duration"]) else ("48",)
+                context.user_data["qr_admin_step"] = {"step":"code_class", "card_id":card_id}
+                buttons = [[InlineKeyboardButton(f"فئة {value}", callback_data=f"qrcard:newclass:{card_id}:{value}")] for value in allowed_classes]
+                await query.message.reply_text("اختار فئة كود التفعيل قبل إضافته:",reply_markup=InlineKeyboardMarkup(buttons))
             else:
                 context.user_data["qr_admin_step"] = {"step":"video", "card_id":int(parts[2])}
                 await query.message.reply_text("أرسل الفيديو الآن كفيديو Telegram (MP4 مفضل). للإلغاء /cancel.")
             return
         if action == "newclass" and len(parts) == 4:
             cid, code_class = int(parts[2]), parts[3]
-            if code_class not in ('100','200'):
-                await query.answer("فئة غير صالحة",show_alert=True); return
+            with db() as conn:
+                card_info = conn.execute("SELECT duration FROM qr_cards WHERE id=?", (cid,)).fetchone()
+            allowed_classes = ("100", "200") if card_info and "12" in str(card_info["duration"]) else ("48",)
+            if code_class not in allowed_classes:
+                await query.answer("فئة غير صالحة لهذا العرض",show_alert=True); return
             context.user_data["qr_admin_step"] = {"step":"code", "card_id":cid, "code_class":code_class}
             await query.answer(); await query.message.reply_text(f"أرسل كود فئة {code_class} (16 رمزاً بالضبط). للإلغاء /cancel."); return
         if action == "codes" and len(parts) == 3:
@@ -9653,7 +9669,7 @@ async def text_handler(update, context):
                 if not card:
                     conn.rollback(); await message.reply_text("البطاقة غير موجودة أو معطلة."); return
                 available_sql = """SELECT c.id,c.code_class FROM qr_card_codes c
-                    WHERE c.card_id=? AND c.code_class IN ('100','200') AND length(c.code)=16
+                    WHERE c.card_id=? AND length(c.code)=16
                     AND NOT EXISTS(SELECT 1 FROM qr_card_assignment_codes ac WHERE ac.code_id=c.id)
                     AND NOT EXISTS(SELECT 1 FROM qr_card_assignments a WHERE a.code_id=c.id)"""
                 if is_12m:
@@ -9662,9 +9678,9 @@ async def text_handler(update, context):
                     if len(stock)!=2:
                         conn.rollback(); await message.reply_text("❌ لا يمكن إنشاء QR لمدة 12 شهر. يلزم كود واحد صالح من فئة 200 وكود واحد صالح من فئة 100 (16 رمزاً لكل كود). راجع سجل الأكواد والمخزون."); return
                 else:
-                    stock=conn.execute(available_sql+" ORDER BY c.id LIMIT ?",(card_id,code_count)).fetchall()
+                    stock=conn.execute(available_sql+" AND c.code_class='48' ORDER BY c.id LIMIT ?",(card_id,code_count)).fetchall()
                     if len(stock)<code_count:
-                        conn.rollback(); await message.reply_text(f"❌ المخزون المصنف والصالح غير كافٍ. طلبت {code_count} أكواد والمتاح حالياً {len(stock)}."); return
+                        conn.rollback(); await message.reply_text(f"❌ المخزون من الفئة 48 والصالح غير كافٍ. طلبت {code_count} أكواد والمتاح حالياً {len(stock)}."); return
                 cur=conn.execute("INSERT INTO qr_card_assignments(card_id,code_id,token,user_id,status,assigned_at) VALUES(?,?,?,?, 'active', ?)",(card_id,stock[0]["id"],token,customer_ref,now_text()))
                 assignment_id=cur.lastrowid
                 conn.executemany("INSERT INTO qr_card_assignment_codes(assignment_id,code_id,position) VALUES(?,?,?)",[(assignment_id,item["id"],i) for i,item in enumerate(stock,1)])
@@ -9690,11 +9706,13 @@ async def text_handler(update, context):
         if len(code) != 16:
             await message.reply_text(f"❌ طول الكود لازم يكون 16 رمزاً بالضبط. الطول الحالي: {len(code)}. أعد إرساله أو /cancel."); return
         code_class = str(qr_step.get("code_class") or "")
-        if code_class not in ("100", "200"):
-            context.user_data.pop("qr_admin_step", None); await message.reply_text("❌ فئة الكود غير محددة. أعد عملية الإضافة."); return
         with db() as conn:
-            exists = conn.execute("SELECT 1 FROM qr_cards WHERE id=?", (qr_step["card_id"],)).fetchone()
-            if not exists: context.user_data.pop("qr_admin_step", None); await message.reply_text("البطاقة غير موجودة."); return
+            card_info = conn.execute("SELECT duration FROM qr_cards WHERE id=?", (qr_step["card_id"],)).fetchone()
+            if not card_info:
+                context.user_data.pop("qr_admin_step", None); await message.reply_text("البطاقة غير موجودة."); return
+            allowed_classes = ("100", "200") if "12" in str(card_info["duration"]) else ("48",)
+            if code_class not in allowed_classes:
+                context.user_data.pop("qr_admin_step", None); await message.reply_text("❌ فئة الكود غير صالحة لهذا العرض. أعد عملية الإضافة."); return
             duplicate=conn.execute("SELECT 1 FROM qr_card_codes WHERE code=? LIMIT 1",(code,)).fetchone()
             if duplicate:
                 await message.reply_text("❌ هذا الكود موجود مسبقاً في المخزون. أرسل كوداً آخر أو /cancel."); return
