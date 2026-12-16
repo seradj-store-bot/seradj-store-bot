@@ -9748,9 +9748,8 @@ async def text_handler(update, context):
             allowed_classes = ("100", "200") if "12" in str(card_info["duration"]) else ("48",)
             if code_class not in allowed_classes:
                 context.user_data.pop("qr_admin_step", None); await message.reply_text("❌ فئة الكود غير صالحة لهذا العرض. أعد عملية الإضافة."); return
-            duplicate=conn.execute("SELECT 1 FROM qr_card_codes WHERE code=? LIMIT 1",(code,)).fetchone()
-            if duplicate:
-                await message.reply_text("❌ هذا الكود موجود مسبقاً في المخزون. أرسل كوداً آخر أو /cancel."); return
+            # Admin may re-add an existing code. Keep the previous inventory
+            # record intact and insert a new stock entry for this card.
             conn.execute("INSERT INTO qr_card_codes(card_id,code,created_at,code_class) VALUES(?,?,?,?)", (qr_step["card_id"],code,now_text(),code_class))
         context.user_data.pop("qr_admin_step", None); await message.reply_text(f"✅ تم حفظ كود فئة {code_class}. تقدر ترجع لسجل كل الأكواد في أي وقت."); return
     if is_admin(user_id) and text == "🎟️ بطاقات QR":
