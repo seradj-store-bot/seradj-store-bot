@@ -2498,6 +2498,16 @@ def get_game(game_id):
         ).fetchone()
 
 
+def conn_qr_card_is_standard_snap(qr_card_id):
+    """Subscriber-visible Snapchat QR offers: one month and twelve months only."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM qr_cards WHERE id=? AND slug IN ('snapplus-1m','snapplus-12m') AND active=1",
+            (int(qr_card_id),),
+        ).fetchone()
+    return bool(row)
+
+
 def get_offers(game_id, active_only=True):
     with db() as conn:
         if active_only:
@@ -3475,7 +3485,11 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
     selected_method = next((m for m in methods if int(m["id"]) == int(recharge_method_id)), None) if recharge_method_id is not None else (methods[0] if methods else None)
     if is_snap_qr_game:
         selected_method = None
-        offers = [o for o in get_offers(game_id) if "qr_card_id" in o.keys() and o["qr_card_id"] is not None]
+        offers = [
+            o for o in get_offers(game_id)
+            if "qr_card_id" in o.keys() and o["qr_card_id"] is not None
+            and conn_qr_card_is_standard_snap(o["qr_card_id"])
+        ]
         context_method_id = None
     else:
         if not selected_method:
@@ -4893,6 +4907,52 @@ async def admin_offers(query, game_id, page=0):
     text=f"{game['emoji']} <b>عروض {game['name']}</b>\n\nاختر العرض لفتح إعداداته أو أرسل قائمة أسعار اللعبة كاملة.\n🟢 مفعّل | 🔴 متوقف\nالعدد: {total}"
     if not total: text+="\n\nما كاين حتى عرض لهذه اللعبة حاليا."
     await edit_query_message(query, text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup(buttons))
+
+
+def build_admin_offer_price_panel(offer_id):
+    """Build the persistent price/payment keyboard for one existing offer."""
+    with db() as conn:
+        offer = conn.execute("SELECT name FROM offers WHERE id=?", (offer_id,)).fetchone()
+        if not offer:
+            return None, None
+        price_row = conn.execute(
+            "SELECT price_baridi, price_flexy, price_baridi_trader, price_flexy_trader, price_usd, price_usd_trader FROM offers WHERE id=?",
+            (offer_id,),
+        ).fetchone()
+        custom_methods = conn.execute("SELECT * FROM custom_payment_methods ORDER BY id").fetchall()
+        offer_method_states = {
+            int(r["method_id"]): int(r["enabled"] or 0)
+            for r in conn.execute(
+                "SELECT method_id, enabled FROM offer_payment_methods WHERE offer_id=?", (offer_id,)
+            ).fetchall()
+        }
+
+    price_buttons = [
+        [InlineKeyboardButton(f"{'✅' if get_setting(f'offer_payment_baridi_{offer_id}', '1') == '1' else '🚫'} BaridiMob / CCP — {'إيقاف' if get_setting(f'offer_payment_baridi_{offer_id}', '1') == '1' else 'تفعيل'} لهذا العرض", callback_data=f"offer_base_pay_toggle:{offer_id}:baridi")],
+        [InlineKeyboardButton(f"{'✅' if get_setting(f'offer_payment_flexy_{offer_id}', '1') == '1' else '🚫'} Flexy — {'إيقاف' if get_setting(f'offer_payment_flexy_{offer_id}', '1') == '1' else 'تفعيل'} لهذا العرض", callback_data=f"offer_base_pay_toggle:{offer_id}:flexy")],
+        [InlineKeyboardButton("👤 الزبون — BaridiMob/CCP", callback_data=f"offer_price_one:{offer_id}:price_baridi")],
+        [InlineKeyboardButton("🏪 التاجر — BaridiMob/CCP", callback_data=f"offer_price_one:{offer_id}:price_baridi_trader")],
+        [InlineKeyboardButton("💵 سعر الدولار للزبون", callback_data=f"offer_price_usd:{offer_id}:price_usd")],
+        [InlineKeyboardButton("💵 سعر الدولار للتاجر", callback_data=f"offer_price_usd:{offer_id}:price_usd_trader")],
+        [InlineKeyboardButton("✏️ تعديل سعري الزبون والتاجر معًا", callback_data=f"offer_price_all:{offer_id}")],
+    ]
+    if custom_methods:
+        price_buttons.append([InlineKeyboardButton("— طرق الدفع المخصصة لهذا العرض —", callback_data=f"offer_payments_info:{offer_id}")])
+        for cm in custom_methods:
+            is_on = offer_method_states.get(int(cm["id"]), 1)
+            price_buttons.append([InlineKeyboardButton(
+                f"{'✅' if is_on else '🚫'} {cm['emoji']} {cm['name']} — {'إيقاف لهذا العرض' if is_on else 'تفعيل لهذا العرض'}",
+                callback_data=f"offer_pay_toggle:{offer_id}:{cm['id']}"
+            )])
+    price_buttons.append([InlineKeyboardButton("🔙 إدارة العرض", callback_data=f"offer_manage:{offer_id}")])
+    panel_text = (
+        f"💰 تعديل سعر العرض: {offer['name']}\n\n"
+        f"الأسعار الحالية: زبون Baridi {price_row['price_baridi']} DA | زبون Flexy {price_row['price_flexy']} DA\n"
+        f"تاجر Baridi {price_row['price_baridi_trader']} DA | تاجر Flexy {price_row['price_flexy_trader']} DA\n"
+        f"دولار الزبون {price_row['price_usd']} USD | دولار التاجر {price_row['price_usd_trader']} USD\n\n"
+        "اختار السعر اللي تحب تبدله فقط؛ باقي الأسعار تبقى كما هي:"
+    )
+    return panel_text, InlineKeyboardMarkup(price_buttons)
 
 
 async def admin_offer_manage(query, offer_id):
@@ -6811,7 +6871,13 @@ async def callback_handler(update, context):
         context.user_data["pending_offer_id"] = offer_id
         context.user_data["pending_offer_usd_column"] = column
         who = "الزبون" if column == "price_usd" else "التاجر"
-        await edit_query_message(query, f"💵 سعر الدولار للـ{who} في {offer['name']} حاليًا: {offer['current_price']} USD\nأرسل السعر الجديد بالدولار (0 لإلغاء السعر بالدولار).\nعند عرض السعر بالدينار يُضرب في سعر بيع الدولار.")
+        await query.answer()
+        await query.message.reply_text(
+            f"💵 سعر الدولار للـ{who} في {offer['name']} حاليًا: {offer['current_price']} USD\n"
+            "أرسل السعر الجديد بالدولار (0 لإلغاء السعر بالدولار).\n"
+            "عند عرض السعر بالدينار يُضرب في سعر بيع الدولار.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 الرجوع إلى قائمة الأسعار", callback_data=f"edit_offer:{offer_id}")]])
+        )
         return
 
     if data.startswith("offer_price_one:"):
@@ -6829,13 +6895,23 @@ async def callback_handler(update, context):
         context.user_data["pending_offer_id"] = offer_id
         context.user_data["pending_offer_price_column"] = column
         labels = {"price_baridi":"سعر الزبون عبر BaridiMob/CCP", "price_baridi_trader":"سعر التاجر عبر BaridiMob/CCP"}
-        await edit_query_message(query, f"✏️ {offer['name']}\n{labels[column]} الحالي: {offer['current_price']} DA\nأرسل السعر الجديد فقط. سيُعاد حساب سعر Flexy المقابل تلقائيًا (+18%).\nللإلغاء أرسل /cancel.")
+        await query.answer()
+        await query.message.reply_text(
+            f"✏️ {offer['name']}\n{labels[column]} الحالي: {offer['current_price']} DA\n"
+            "أرسل السعر الجديد فقط. سيُعاد حساب سعر Flexy المقابل تلقائيًا (+18%).\nللإلغاء أرسل /cancel.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 الرجوع إلى قائمة الأسعار", callback_data=f"edit_offer:{offer_id}")]])
+        )
         return
     if data.startswith("offer_price_all:"):
         offer_id = int(data.split(":", 1)[1])
         context.user_data["admin_step"] = "edit_price_data"
         context.user_data["pending_offer_id"] = offer_id
-        await edit_query_message(query, "أرسل السعرين بهذا الترتيب:\nسعر الزبون BaridiMob | سعر التاجر BaridiMob\nمثال: 750 | 650\nسيُحسب سعر Flexy تلقائيًا بإضافة 18%. أرسل /cancel للإلغاء.")
+        await query.answer()
+        await query.message.reply_text(
+            "أرسل السعرين بهذا الترتيب:\nسعر الزبون BaridiMob | سعر التاجر BaridiMob\n"
+            "مثال: 750 | 650\nسيُحسب سعر Flexy تلقائيًا بإضافة 18%. أرسل /cancel للإلغاء.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 الرجوع إلى قائمة الأسعار", callback_data=f"edit_offer:{offer_id}")]])
+        )
         return
 
     if data == "orders_delete_all":
@@ -8157,31 +8233,11 @@ async def callback_handler(update, context):
             return
 
         context.user_data["pending_offer_id"] = offer_id
-        with db() as conn:
-            price_row = conn.execute("SELECT price_baridi, price_flexy, price_baridi_trader, price_flexy_trader, price_usd_trader FROM offers WHERE id=?", (offer_id,)).fetchone()
-            custom_methods = conn.execute("SELECT * FROM custom_payment_methods ORDER BY id").fetchall()
-            offer_method_states = {int(r["method_id"]): int(r["enabled"] or 0) for r in conn.execute("SELECT method_id, enabled FROM offer_payment_methods WHERE offer_id=?", (offer_id,)).fetchall()}
-        price_buttons = [
-            [InlineKeyboardButton(f"{'✅' if get_setting(f'offer_payment_baridi_{offer_id}', '1') == '1' else '🚫'} BaridiMob / CCP — {'إيقاف' if get_setting(f'offer_payment_baridi_{offer_id}', '1') == '1' else 'تفعيل'} لهذا العرض", callback_data=f"offer_base_pay_toggle:{offer_id}:baridi")],
-            [InlineKeyboardButton(f"{'✅' if get_setting(f'offer_payment_flexy_{offer_id}', '1') == '1' else '🚫'} Flexy — {'إيقاف' if get_setting(f'offer_payment_flexy_{offer_id}', '1') == '1' else 'تفعيل'} لهذا العرض", callback_data=f"offer_base_pay_toggle:{offer_id}:flexy")],
-            [InlineKeyboardButton("👤 الزبون — BaridiMob/CCP", callback_data=f"offer_price_one:{offer_id}:price_baridi")],
-            [InlineKeyboardButton("🏪 التاجر — BaridiMob/CCP", callback_data=f"offer_price_one:{offer_id}:price_baridi_trader")],
-            [InlineKeyboardButton("💵 سعر الدولار للزبون", callback_data=f"offer_price_usd:{offer_id}:price_usd")],
-            [InlineKeyboardButton("💵 سعر الدولار للتاجر", callback_data=f"offer_price_usd:{offer_id}:price_usd_trader")],
-            [InlineKeyboardButton("✏️ تعديل سعري الزبون والتاجر معًا", callback_data=f"offer_price_all:{offer_id}")],
-        ]
-        if custom_methods:
-            price_buttons.append([InlineKeyboardButton("— طرق الدفع المخصصة لهذا العرض —", callback_data=f"offer_payments_info:{offer_id}")])
-            for cm in custom_methods:
-                is_on = offer_method_states.get(int(cm["id"]), 1)
-                price_buttons.append([InlineKeyboardButton(f"{'✅' if is_on else '🚫'} {cm['emoji']} {cm['name']} — {'إيقاف لهذا العرض' if is_on else 'تفعيل لهذا العرض'}", callback_data=f"offer_pay_toggle:{offer_id}:{cm['id']}")])
-        await edit_query_message(query, 
-            f"💰 تعديل سعر العرض: {offer['name']}\n\n"
-            f"الأسعار الحالية: زبون Baridi {price_row['price_baridi']} DA | زبون Flexy {price_row['price_flexy']} DA\n"
-            f"تاجر DA {price_row['price_baridi_trader']} DA | تاجر USD {price_row['price_usd_trader']} USD\n\n"
-            "اختار السعر اللي تحب تبدله فقط؛ باقي الأسعار تبقى كما هي:",
-            reply_markup=InlineKeyboardMarkup(price_buttons)
-        )
+        panel_text, panel_markup = build_admin_offer_price_panel(offer_id)
+        if not panel_markup:
+            await edit_query_message(query, "❌ العرض غير موجود.")
+            return
+        await edit_query_message(query, panel_text, reply_markup=panel_markup)
 
     elif data.startswith("offer_base_pay_toggle:"):
         if not is_admin(user_id):
@@ -8204,26 +8260,9 @@ async def callback_handler(update, context):
         new_state = "0" if get_setting(key, "1") == "1" else "1"
         set_setting(key, new_state)
         await query.answer("تم إيقاف طريقة الدفع لهذا العرض." if new_state == "0" else "تم تفعيل طريقة الدفع لهذا العرض.")
-        # أعد فتح لوحة أسعار العرض لتحديث أزرار الحالة
-        with db() as conn:
-            offer = conn.execute("SELECT name FROM offers WHERE id=?", (offer_id,)).fetchone()
-            price_row = conn.execute("SELECT price_baridi, price_flexy, price_baridi_trader, price_flexy_trader, price_usd_trader FROM offers WHERE id=?", (offer_id,)).fetchone()
-            custom_methods = conn.execute("SELECT * FROM custom_payment_methods ORDER BY id").fetchall()
-            offer_method_states = {int(r["method_id"]): int(r["enabled"] or 0) for r in conn.execute("SELECT method_id, enabled FROM offer_payment_methods WHERE offer_id=?", (offer_id,)).fetchall()}
-        price_buttons = [
-            [InlineKeyboardButton(f"{'✅' if get_setting(f'offer_payment_baridi_{offer_id}', '1') == '1' else '🚫'} BaridiMob / CCP — {'إيقاف' if get_setting(f'offer_payment_baridi_{offer_id}', '1') == '1' else 'تفعيل'} لهذا العرض", callback_data=f"offer_base_pay_toggle:{offer_id}:baridi")],
-            [InlineKeyboardButton(f"{'✅' if get_setting(f'offer_payment_flexy_{offer_id}', '1') == '1' else '🚫'} Flexy — {'إيقاف' if get_setting(f'offer_payment_flexy_{offer_id}', '1') == '1' else 'تفعيل'} لهذا العرض", callback_data=f"offer_base_pay_toggle:{offer_id}:flexy")],
-            [InlineKeyboardButton("👤 الزبون — BaridiMob/CCP", callback_data=f"offer_price_one:{offer_id}:price_baridi")],
-            [InlineKeyboardButton("🏪 التاجر — BaridiMob/CCP", callback_data=f"offer_price_one:{offer_id}:price_baridi_trader")],
-            [InlineKeyboardButton("💵 سعر الدولار للزبون", callback_data=f"offer_price_usd:{offer_id}:price_usd")],
-            [InlineKeyboardButton("💵 سعر الدولار للتاجر", callback_data=f"offer_price_usd:{offer_id}:price_usd_trader")],
-            [InlineKeyboardButton("✏️ تعديل سعري الزبون والتاجر معًا", callback_data=f"offer_price_all:{offer_id}")],
-        ]
-        for cm in custom_methods:
-            is_on = offer_method_states.get(int(cm["id"]), 1)
-            price_buttons.append([InlineKeyboardButton(f"{'✅' if is_on else '🚫'} {cm['emoji']} {cm['name']} — {'إيقاف لهذا العرض' if is_on else 'تفعيل لهذا العرض'}", callback_data=f"offer_pay_toggle:{offer_id}:{cm['id']}")])
-        price_buttons.append([InlineKeyboardButton("🔙 إدارة العرض", callback_data=f"offer_manage:{offer_id}")])
-        await edit_query_message(query, f"💰 تعديل سعر العرض: {offer['name']}\n\nالأسعار الحالية: زبون Baridi {price_row['price_baridi']} DA | زبون Flexy {price_row['price_flexy']} DA\nتاجر Baridi {price_row['price_baridi_trader']} DA | Flexy {price_row['price_flexy_trader']} DA\n\nيمكنك تفعيل أو إيقاف طرق الدفع لهذا العرض فقط.", reply_markup=InlineKeyboardMarkup(price_buttons))
+        panel_text, panel_markup = build_admin_offer_price_panel(offer_id)
+        if panel_markup:
+            await edit_query_message(query, panel_text, reply_markup=panel_markup)
 
     elif data.startswith("offer_pay_toggle:"):
         if not is_admin(user_id):
@@ -8244,25 +8283,9 @@ async def callback_handler(update, context):
             new_state = 0 if row and int(row["enabled"] or 0) else 1
             conn.execute("INSERT INTO offer_payment_methods (offer_id, method_id, enabled) VALUES (?, ?, ?) ON CONFLICT(offer_id, method_id) DO UPDATE SET enabled=excluded.enabled", (offer_id, method_id, new_state))
         await query.answer("تم تحديث طريقة الدفع لهذا العرض.")
-        # Refresh the offer's price/payment controls
-        with db() as conn:
-            offer = conn.execute("SELECT name FROM offers WHERE id=?", (offer_id,)).fetchone()
-            price_row = conn.execute("SELECT price_baridi, price_flexy, price_baridi_trader, price_flexy_trader, price_usd_trader FROM offers WHERE id=?", (offer_id,)).fetchone()
-            custom_methods = conn.execute("SELECT * FROM custom_payment_methods ORDER BY id").fetchall()
-            offer_method_states = {int(r["method_id"]): int(r["enabled"] or 0) for r in conn.execute("SELECT method_id, enabled FROM offer_payment_methods WHERE offer_id=?", (offer_id,)).fetchall()}
-        price_buttons = [
-            [InlineKeyboardButton(f"{'✅' if get_setting(f'offer_payment_baridi_{offer_id}', '1') == '1' else '🚫'} BaridiMob / CCP — {'إيقاف' if get_setting(f'offer_payment_baridi_{offer_id}', '1') == '1' else 'تفعيل'} لهذا العرض", callback_data=f"offer_base_pay_toggle:{offer_id}:baridi")],
-            [InlineKeyboardButton(f"{'✅' if get_setting(f'offer_payment_flexy_{offer_id}', '1') == '1' else '🚫'} Flexy — {'إيقاف' if get_setting(f'offer_payment_flexy_{offer_id}', '1') == '1' else 'تفعيل'} لهذا العرض", callback_data=f"offer_base_pay_toggle:{offer_id}:flexy")],
-            [InlineKeyboardButton("👤 الزبون — BaridiMob/CCP", callback_data=f"offer_price_one:{offer_id}:price_baridi")],
-            [InlineKeyboardButton("🏪 التاجر — BaridiMob/CCP", callback_data=f"offer_price_one:{offer_id}:price_baridi_trader")],
-            [InlineKeyboardButton("💵 سعر الدولار للزبون", callback_data=f"offer_price_usd:{offer_id}:price_usd")],
-            [InlineKeyboardButton("💵 سعر الدولار للتاجر", callback_data=f"offer_price_usd:{offer_id}:price_usd_trader")],
-            [InlineKeyboardButton("✏️ تعديل سعري الزبون والتاجر معًا", callback_data=f"offer_price_all:{offer_id}")],
-        ]
-        for cm in custom_methods:
-            is_on = offer_method_states.get(int(cm["id"]), 1)
-            price_buttons.append([InlineKeyboardButton(f"{'✅' if is_on else '🚫'} {cm['emoji']} {cm['name']} — {'إيقاف لهذا العرض' if is_on else 'تفعيل لهذا العرض'}", callback_data=f"offer_pay_toggle:{offer_id}:{cm['id']}")])
-        await query.message.reply_text(f"💰 تعديل سعر العرض: {offer['name']}\n\nالأسعار الحالية: زبون Baridi {price_row['price_baridi']} DA | زبون Flexy {price_row['price_flexy']} DA\nتاجر Baridi {price_row['price_baridi_trader']} DA | Flexy {price_row['price_flexy_trader']} DA\n\nيمكنك تفعيل أو إيقاف طرق الدفع المخصصة لهذا العرض:", reply_markup=InlineKeyboardMarkup(price_buttons))
+        panel_text, panel_markup = build_admin_offer_price_panel(offer_id)
+        if panel_markup:
+            await edit_query_message(query, panel_text, reply_markup=panel_markup)
 
     elif data in ("pay_usd_rate", "pay_usd_sell_rate", "pay_usd_buy_rate"):
         if not is_admin(user_id):
@@ -11025,7 +11048,11 @@ async def text_handler(update, context):
             context.user_data.pop("admin_step", None)
             context.user_data.pop("pending_offer_id", None)
             context.user_data.pop("pending_offer_usd_column", None)
-            await message.reply_text(f"✅ تم حفظ سعر الدولار {new_price} USD للعرض {offer_name['name'] if offer_name else ''}. سعر الدينار المقابل يُحسب تلقائيًا بسعر بيع الدولار.", reply_markup=admin_keyboard())
+            panel_text, panel_markup = build_admin_offer_price_panel(int(offer_id))
+            await message.reply_text(
+                f"✅ تم حفظ سعر الدولار {new_price} USD للعرض {offer_name['name'] if offer_name else ''}. سعر الدينار المقابل يُحسب تلقائيًا بسعر بيع الدولار.\n\n{panel_text or ''}",
+                reply_markup=panel_markup or admin_keyboard()
+            )
             return
 
         # تعديل سعر واحد فقط لعرض مع الحفاظ على بقية الأسعار
@@ -11058,7 +11085,11 @@ async def text_handler(update, context):
             if not result.rowcount or not offer_name_row:
                 await message.reply_text("❌ العرض غير موجود.", reply_markup=admin_keyboard())
             else:
-                await message.reply_text(f"✅ تم تعديل سعر BaridiMob إلى {new_price} DA للعرض {offer_name_row['name']}، وتم حساب سعر Flexy تلقائيًا (+18%).", reply_markup=admin_keyboard())
+                panel_text, panel_markup = build_admin_offer_price_panel(int(offer_id))
+                await message.reply_text(
+                    f"✅ تم تعديل سعر BaridiMob إلى {new_price} DA للعرض {offer_name_row['name']}، وتم حساب سعر Flexy تلقائيًا (+18%).\n\n{panel_text or ''}",
+                    reply_markup=panel_markup or admin_keyboard()
+                )
             return
 
         # تعديل أسعار عرض
@@ -11109,16 +11140,13 @@ async def text_handler(update, context):
 
             context.user_data.pop("admin_step", None)
             context.user_data.pop("pending_offer_id", None)
-
+            panel_text, panel_markup = build_admin_offer_price_panel(int(offer_id)) if offer_id else (None, None)
             await message.reply_text(
                 "✅ تم تعديل الأسعار بنجاح.\n\n"
                 f"🏦 BaridiMob/CCP: {price_baridi} DA\n"
                 f"📱 Flexy (محسوب +18%): {price_flexy} DA\n"
-                f"🏪 للتاجر — BaridiMob/CCP: {price_baridi_trader} DA | Flexy (محسوب +18%): {price_flexy_trader} DA",
-                reply_markup=ReplyKeyboardMarkup(
-                    ADMIN_PANEL_MENU,
-                    resize_keyboard=True,
-                ),
+                f"🏪 للتاجر — BaridiMob/CCP: {price_baridi_trader} DA | Flexy (محسوب +18%): {price_flexy_trader} DA\n\n{panel_text or ''}",
+                reply_markup=panel_markup or ReplyKeyboardMarkup(ADMIN_PANEL_MENU, resize_keyboard=True),
             )
             return
 
