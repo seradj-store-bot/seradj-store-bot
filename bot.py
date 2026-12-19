@@ -2047,9 +2047,15 @@ def init_db():
             completed_orders INTEGER DEFAULT 0,
             rejected_orders INTEGER DEFAULT 0,
             completed_revenue INTEGER DEFAULT 0,
+            completed_revenue_usd REAL DEFAULT 0,
             archived_at TEXT DEFAULT ''
         );
         """)
+        # Safe migration for the monthly archive: keep DA and USD revenue separate.
+        monthly_archive_cols = {row["name"] for row in conn.execute("PRAGMA table_info(monthly_stats_archive)").fetchall()}
+        if "completed_revenue_usd" not in monthly_archive_cols:
+            conn.execute("ALTER TABLE monthly_stats_archive ADD COLUMN completed_revenue_usd REAL DEFAULT 0")
+
         # Isolated Flexy monitoring subsystem; does not touch shop wallets/orders.
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS flexy_subscribers (
@@ -5183,11 +5189,11 @@ async def admin_customer_orders(query, target_id):
 
 
 # =========================
-# تصفير بيانات الحسابات مع حفظ ملخص إحصائي لشهرين
+# تصفير بيانات الحسابات مع حفظ الأرشيف الإحصائي الشهري الكامل
 # =========================
 
 def reset_customer_data_preserving_stats():
-    """Archive monthly order aggregates for the last two months, then clear transactional/user data.
+    """Archive every month with orders, then clear transactional/user data.
     Products, prices and settings are deliberately preserved.
     """
     with db() as conn:
@@ -5195,17 +5201,17 @@ def reset_customer_data_preserving_stats():
         conn.execute("""
             INSERT INTO monthly_stats_archive
                 (month, users_count, total_orders, pending_orders, processing_orders,
-                 completed_orders, rejected_orders, completed_revenue, archived_at)
+                 completed_orders, rejected_orders, completed_revenue, completed_revenue_usd, archived_at)
             SELECT substr(created_at, 1, 7) AS month,
                    COUNT(DISTINCT user_id), COUNT(*),
                    SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END),
                    SUM(CASE WHEN status='processing' THEN 1 ELSE 0 END),
                    SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END),
                    SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END),
-                   SUM(CASE WHEN status='completed' THEN price ELSE 0 END), ?
+                   SUM(CASE WHEN status='completed' AND UPPER(COALESCE(currency,'DA'))!='USD' THEN price ELSE 0 END),
+                   SUM(CASE WHEN status='completed' AND UPPER(COALESCE(currency,'DA'))='USD' THEN price ELSE 0 END), ?
             FROM orders
-            WHERE created_at >= datetime('now', '-2 months')
-              AND created_at IS NOT NULL AND created_at != ''
+            WHERE created_at IS NOT NULL AND created_at != ''
             GROUP BY substr(created_at, 1, 7)
             ON CONFLICT(month) DO UPDATE SET
                 users_count=excluded.users_count,
@@ -5215,10 +5221,10 @@ def reset_customer_data_preserving_stats():
                 completed_orders=excluded.completed_orders,
                 rejected_orders=excluded.rejected_orders,
                 completed_revenue=excluded.completed_revenue,
+                completed_revenue_usd=excluded.completed_revenue_usd,
                 archived_at=excluded.archived_at
         """, (now_text(),))
-        # Keep only the two most recent calendar-month summaries.
-        conn.execute("DELETE FROM monthly_stats_archive WHERE month < strftime('%Y-%m', date('now', 'start of month', '-1 month'))")
+        # Keep the complete monthly archive; never discard older summaries.
         # Reset user accounts, orders, wallet transactions and customer support sessions.
         conn.execute("DELETE FROM orders")
         conn.execute("DELETE FROM wallet_deposits")
@@ -5230,129 +5236,139 @@ def reset_customer_data_preserving_stats():
 
 
 async def show_archived_stats(query):
+    """Show every archived month, not only the two latest months."""
     with db() as conn:
-        rows = conn.execute("SELECT * FROM monthly_stats_archive ORDER BY month DESC LIMIT 2").fetchall()
+        rows = conn.execute("SELECT * FROM monthly_stats_archive ORDER BY month DESC").fetchall()
     if not rows:
-        await edit_query_message(query, 
-            "📊 ما كاين حتى إحصائيات محفوظة للشهرين الأخيرين.\n\nالإحصائيات المحفوظة هي ملخصات شهرية فقط، ماشي تفاصيل طلبات أو حسابات.",
+        await edit_query_message(query,
+            "📊 ما كاين حتى شهر مؤرشف حالياً. الإحصائيات الشهرية الحالية تلقاها في زر الأشهر.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="adm_stats")]])
         )
         return
-    lines = ["🗂️ <b>الإحصائيات المحفوظة للشهرين الأخيرين</b>", "<i>ملخصات شهرية؛ تفاصيل الحسابات والطلبات القديمة لا تبقى بعد التصفير.</i>"]
+    lines = ["🗂️ <b>الأرشيف الشهري الكامل</b>", "<i>الأشهر المحفوظة قبل تصفير البيانات.</i>"]
     for r in rows:
         lines.append(
             f"\n📅 <b>{r['month']}</b>\n"
-            f"👥 مستخدمون لديهم طلبات: {r['users_count']}\n"
+            f"👥 زبائن لديهم طلبات: {r['users_count']}\n"
             f"🧾 مجموع الطلبات: {r['total_orders']}\n"
             f"⏳ معلقة: {r['pending_orders']} | 🔄 قيد التنفيذ: {r['processing_orders']}\n"
             f"✅ مكتملة: {r['completed_orders']} | ❌ مرفوضة: {r['rejected_orders']}\n"
-            f"💰 قيمة الطلبات المكتملة: {r['completed_revenue']} DA"
+            f"💰 مداخيل الطلبات المكتملة: {r['completed_revenue']} DA | {float(r['completed_revenue_usd'] or 0):,.2f} USD"
         )
-    await edit_query_message(query, "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="adm_stats")]]))
+    await edit_query_message(query, "\n".join(lines), parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="adm_stats")]]))
 
 
-async def show_stats(query):
+async def show_monthly_stats(query):
+    """List live monthly aggregates plus archived months after a data reset."""
     with db() as conn:
-        total_orders = conn.execute(
-            "SELECT COUNT(*) FROM orders"
-        ).fetchone()[0]
+        live = conn.execute("""
+            SELECT substr(created_at,1,7) AS month,
+                   COUNT(*) AS total_orders,
+                   SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_orders,
+                   SUM(CASE WHEN status='processing' THEN 1 ELSE 0 END) AS processing_orders,
+                   SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed_orders,
+                   SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected_orders,
+                   COUNT(DISTINCT user_id) AS users_count,
+                   SUM(CASE WHEN status='completed' AND UPPER(COALESCE(currency,'DA'))='USD' THEN price ELSE 0 END) AS revenue_usd,
+                   SUM(CASE WHEN status='completed' AND UPPER(COALESCE(currency,'DA'))!='USD' THEN price ELSE 0 END) AS revenue_da
+            FROM orders WHERE created_at IS NOT NULL AND length(created_at)>=7
+            GROUP BY substr(created_at,1,7)
+        """).fetchall()
+        archived = conn.execute("SELECT * FROM monthly_stats_archive ORDER BY month DESC").fetchall()
+    combined = {r['month']: {
+        'total_orders': int(r['total_orders'] or 0), 'pending_orders': int(r['pending_orders'] or 0),
+        'processing_orders': int(r['processing_orders'] or 0), 'completed_orders': int(r['completed_orders'] or 0),
+        'rejected_orders': int(r['rejected_orders'] or 0), 'users_count': int(r['users_count'] or 0),
+        'revenue_da': float(r['revenue_da'] or 0), 'revenue_usd': float(r['revenue_usd'] or 0),
+    } for r in live}
+    for r in archived:
+        # Archive rows are used only when live order details have already been reset.
+        if r['month'] not in combined:
+            combined[r['month']] = {
+                'total_orders': int(r['total_orders'] or 0), 'pending_orders': int(r['pending_orders'] or 0),
+                'processing_orders': int(r['processing_orders'] or 0), 'completed_orders': int(r['completed_orders'] or 0),
+                'rejected_orders': int(r['rejected_orders'] or 0), 'users_count': int(r['users_count'] or 0),
+                'revenue_da': float(r['completed_revenue'] or 0), 'revenue_usd': float(r['completed_revenue_usd'] or 0),
+            }
+    if not combined:
+        body = "📅 ما كاين حتى طلبات مسجلة لحد الآن."
+    else:
+        lines = ["📅 <b>إحصائيات كل شهر</b>"]
+        for month in sorted(combined, reverse=True):
+            r = combined[month]
+            lines.append(
+                f"\n🗓️ <b>{month}</b>\n"
+                f"🧾 الطلبات: {r['total_orders']} | 👥 الزبائن: {r['users_count']}\n"
+                f"⏳ {r['pending_orders']} | 🔄 {r['processing_orders']} | ✅ {r['completed_orders']} | ❌ {r['rejected_orders']}\n"
+                f"💰 المداخيل المكتملة: {r['revenue_da']:,.2f} DA | {r['revenue_usd']:,.2f} USD"
+            )
+        body = "\n".join(lines)
+    await edit_query_message(query, body, parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="adm_stats")]]))
 
-        pending_orders = conn.execute(
-            "SELECT COUNT(*) FROM orders WHERE status = 'pending'"
-        ).fetchone()[0]
 
-        processing_orders = conn.execute(
-            "SELECT COUNT(*) FROM orders WHERE status = 'processing'"
-        ).fetchone()[0]
+async def show_stats(query, period="all"):
+    now = datetime.now()
+    if period == "today":
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        heading = "📆 إحصائيات اليوم"
+    elif period == "week":
+        start = now - timedelta(days=7)
+        heading = "📆 إحصائيات آخر 7 أيام"
+    elif period == "month":
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        heading = "📆 إحصائيات الشهر الحالي"
+    else:
+        start = None
+        heading = "📊 الإحصائيات العامة"
 
-        completed_orders = conn.execute(
-            "SELECT COUNT(*) FROM orders WHERE status = 'completed'"
-        ).fetchone()[0]
+    where = ""
+    params = ()
+    if start is not None:
+        where = " WHERE created_at >= ?"
+        params = (start.strftime("%Y-%m-%d %H:%M:%S"),)
 
-        rejected_orders = conn.execute(
-            "SELECT COUNT(*) FROM orders WHERE status = 'rejected'"
-        ).fetchone()[0]
+    with db() as conn:
+        stats = conn.execute(f"""
+            SELECT COUNT(*) AS total_orders,
+                   SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_orders,
+                   SUM(CASE WHEN status='processing' THEN 1 ELSE 0 END) AS processing_orders,
+                   SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed_orders,
+                   SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected_orders,
+                   SUM(CASE WHEN status='completed' AND UPPER(COALESCE(currency,'DA'))='USD' THEN price ELSE 0 END) AS revenue_usd,
+                   SUM(CASE WHEN status='completed' AND UPPER(COALESCE(currency,'DA'))!='USD' THEN price ELSE 0 END) AS revenue_da,
+                   COUNT(DISTINCT user_id) AS customers
+            FROM orders {where}
+        """, params).fetchone()
+        total_users = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+        active_games = int(conn.execute("SELECT COUNT(*) FROM games WHERE active=1").fetchone()[0])
+        active_offers = int(conn.execute("SELECT COUNT(*) FROM offers WHERE active=1").fetchone()[0])
+        rating_sql = "SELECT COUNT(*) AS n, COALESCE(AVG(r.rating),0) AS avg FROM order_ratings r JOIN orders o ON o.id=r.order_id" + (" WHERE o.created_at >= ?" if start is not None else "")
+        rating = conn.execute(rating_sql, params).fetchone()
 
-        total_users = conn.execute(
-            "SELECT COUNT(*) FROM users"
-        ).fetchone()[0]
-
-        completed_revenue = conn.execute(
-            """
-            SELECT COALESCE(SUM(price), 0)
-            FROM orders
-            WHERE status = 'completed'
-            """
-        ).fetchone()[0]
-
-        active_games = conn.execute(
-            "SELECT COUNT(*) FROM games WHERE active = 1"
-        ).fetchone()[0]
-
-        active_offers = conn.execute(
-            "SELECT COUNT(*) FROM offers WHERE active = 1"
-        ).fetchone()[0]
-
-        # Rating summary: count unique subscribers, all submitted ratings,
-        # average score, and the number of votes for each star level.
-        rating_summary = conn.execute(
-            """
-            SELECT COUNT(DISTINCT user_id) AS rated_users,
-                   COUNT(*) AS total_ratings,
-                   COALESCE(AVG(rating), 0) AS average_rating
-            FROM order_ratings
-            """
-        ).fetchone()
-        rating_distribution = {
-            int(row["rating"]): int(row["votes"])
-            for row in conn.execute(
-                "SELECT rating, COUNT(*) AS votes FROM order_ratings GROUP BY rating"
-            ).fetchall()
-        }
-
-    rated_users = int(rating_summary["rated_users"] or 0)
-    total_ratings = int(rating_summary["total_ratings"] or 0)
-    average_rating = float(rating_summary["average_rating"] or 0)
-    rating_lines = "\n".join(
-        f"{'⭐' * stars}: {rating_distribution.get(stars, 0)}"
-        for stars in range(5, 0, -1)
+    n = lambda key: int(stats[key] or 0)
+    money_da = float(stats['revenue_da'] or 0)
+    money_usd = float(stats['revenue_usd'] or 0)
+    body = (
+        f"<b>{heading}</b>\n"
+        + (f"من: {start.strftime('%Y-%m-%d %H:%M')}\n\n" if start is not None else "\n")
+        + f"🧾 مجموع الطلبات: {n('total_orders')}\n"
+        + f"⏳ معلقة: {n('pending_orders')}\n🔄 قيد التنفيذ: {n('processing_orders')}\n"
+        + f"✅ مكتملة: {n('completed_orders')}\n❌ مرفوضة: {n('rejected_orders')}\n\n"
+        + f"👥 زبائن لديهم طلبات: {n('customers')}\n"
+        + f"💰 مداخيل الطلبات المكتملة: {money_da:,.2f} DA\n"
+        + f"💵 مداخيل الطلبات المكتملة: {money_usd:,.2f} USD\n\n"
+        + f"⭐ التقييمات: {int(rating['n'] or 0)} | المتوسط: {float(rating['avg'] or 0):.2f}/5\n\n"
+        + f"👤 إجمالي الحسابات الحالية: {total_users}\n🎮 الألعاب المفعلة: {active_games} | 📦 العروض المفعلة: {active_offers}"
     )
-
-    text = (
-        "📊 <b>إحصائيات SERADJ STORE</b>\n\n"
-        f"👥 عدد المستخدمين: {total_users}\n"
-        f"🎮 الألعاب المفعلة: {active_games}\n"
-        f"📦 العروض المفعلة: {active_offers}\n\n"
-        f"🧾 مجموع الطلبات: {total_orders}\n"
-        f"⏳ طلبات جديدة: {pending_orders}\n"
-        f"🔄 قيد التنفيذ: {processing_orders}\n"
-        f"✅ طلبات مكتملة: {completed_orders}\n"
-        f"❌ طلبات مرفوضة: {rejected_orders}\n\n"
-        f"💰 قيمة الطلبات المكتملة: {completed_revenue} DA\n\n"
-        "⭐ <b>تقييمات المشتركين</b>\n"
-        f"👥 عدد المشتركين الذين قيّموا: {rated_users}\n"
-        f"📝 مجموع التقييمات: {total_ratings}\n"
-        f"⭐ متوسط التقييم: {average_rating:.2f}/5\n"
-        f"{rating_lines}"
-    )
-
-    await edit_query_message(query, 
-        text,
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    "🔄 تحديث",
-                    callback_data="adm_stats",
-                ),
-                InlineKeyboardButton(
-                    "🗂️ إحصائيات الشهرين الماضيين",
-                    callback_data="adm_archived_stats",
-                ),
-            ],
-            [InlineKeyboardButton("🔙 رجوع", callback_data="adm_home")]
-        ]),
-    )
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📅 اليوم", callback_data="adm_stats:today"), InlineKeyboardButton("📅 آخر 7 أيام", callback_data="adm_stats:week")],
+        [InlineKeyboardButton("🗓️ الشهر الحالي", callback_data="adm_stats:month"), InlineKeyboardButton("📊 عام", callback_data="adm_stats:all")],
+        [InlineKeyboardButton("🗂️ كل الأشهر", callback_data="adm_monthly_stats")],
+        [InlineKeyboardButton("🔄 تحديث", callback_data=f"adm_stats:{period}"), InlineKeyboardButton("🔙 رجوع", callback_data="adm_home")],
+    ])
+    await edit_query_message(query, body, parse_mode="HTML", reply_markup=keyboard)
 
 
 # =========================
@@ -7763,15 +7779,18 @@ async def callback_handler(update, context):
         await edit_query_message(query, "✅ تم تفعيل حساب التاجر." if approved else "تم رفض طلب التاجر.")
         return
 
-    # عرض إحصائيات الشهرين المحفوظة
+    # عرض الأرشيف الشهري الكامل
     if data == "adm_archived_stats":
         await show_archived_stats(query)
+        return
+    if data == "adm_monthly_stats":
+        await show_monthly_stats(query)
         return
 
     # تصفير البيانات مع تأكيد مزدوج
     if data == "reset_data":
         await edit_query_message(query, 
-            "⚠️ <b>تأكيد تصفير البيانات</b>\n\nسيتم حذف حسابات الزبائن والتجار، الطلبات، الأرصدة، نقاط الولاء، الديون، وصولات تعبئة الرصيد وتسديد الديون.\n\nستبقى الألعاب والعروض والأسعار وإعدادات البوت. سيتم حفظ ملخص إحصائي شهري للشهر الحالي والشهر السابق فقط، دون أسماء أو تفاصيل الطلبات.\n\nهل تريد المتابعة؟",
+            "⚠️ <b>تأكيد تصفير البيانات</b>\n\nسيتم حذف حسابات الزبائن والتجار، الطلبات، الأرصدة، نقاط الولاء، الديون، وصولات تعبئة الرصيد وتسديد الديون.\n\nستبقى الألعاب والعروض والأسعار وإعدادات البوت. سيتم حفظ ملخص إحصائي لكل شهر سابق، دون أسماء أو تفاصيل الطلبات.\n\nهل تريد المتابعة؟",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🧹 نعم، صفّر البيانات", callback_data="reset_confirm")],
@@ -7788,7 +7807,7 @@ async def callback_handler(update, context):
             await edit_query_message(query, "❌ فشل تصفير البيانات. لم نؤكد نجاح العملية؛ راجع سجل السيرفر وقاعدة البيانات.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="adm_home")]]))
             return
         await edit_query_message(query, 
-            "✅ تم تصفير حسابات الزبائن والتجار والطلبات والأرصدة والديون ووصولات الدفع.\n\n🎮 الألعاب والعروض والأسعار والإعدادات بقيت كما هي.\n🗂️ تم حفظ ملخصات إحصائية للشهر الحالي والشهر السابق إذا كانت هناك طلبات ضمن هذه الفترة.\n\nخذ نسخة احتياطية من قاعدة البيانات قبل أي تعديل إضافي.",
+            "✅ تم تصفير حسابات الزبائن والتجار والطلبات والأرصدة والديون ووصولات الدفع.\n\n🎮 الألعاب والعروض والأسعار والإعدادات بقيت كما هي.\n🗂️ تم حفظ الأرشيف الإحصائي الشهري الكامل إذا كانت هناك طلبات مسجلة.\n\nخذ نسخة احتياطية من قاعدة البيانات قبل أي تعديل إضافي.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📊 عرض الإحصائيات المحفوظة", callback_data="adm_archived_stats")], [InlineKeyboardButton("🔙 لوحة الإدارة", callback_data="adm_home")]])
         )
         return
@@ -7862,8 +7881,11 @@ async def callback_handler(update, context):
         await edit_query_message(query, f"👤 اختر زبونًا — {total} زبون:", reply_markup=InlineKeyboardMarkup(buttons))
 
     # الإحصائيات
-    elif data == "adm_stats":
-        await show_stats(query)
+    elif data == "adm_stats" or data.startswith("adm_stats:"):
+        period = data.split(":", 1)[1] if ":" in data else "all"
+        if period not in ("today", "week", "month", "all"):
+            period = "all"
+        await show_stats(query, period)
 
     # إدارة إيموجيات Premium لكل لعبة
     elif data.startswith("premium_game:"):
