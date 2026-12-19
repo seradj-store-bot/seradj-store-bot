@@ -5295,6 +5295,31 @@ async def show_stats(query):
             "SELECT COUNT(*) FROM offers WHERE active = 1"
         ).fetchone()[0]
 
+        # Rating summary: count unique subscribers, all submitted ratings,
+        # average score, and the number of votes for each star level.
+        rating_summary = conn.execute(
+            """
+            SELECT COUNT(DISTINCT user_id) AS rated_users,
+                   COUNT(*) AS total_ratings,
+                   COALESCE(AVG(rating), 0) AS average_rating
+            FROM order_ratings
+            """
+        ).fetchone()
+        rating_distribution = {
+            int(row["rating"]): int(row["votes"])
+            for row in conn.execute(
+                "SELECT rating, COUNT(*) AS votes FROM order_ratings GROUP BY rating"
+            ).fetchall()
+        }
+
+    rated_users = int(rating_summary["rated_users"] or 0)
+    total_ratings = int(rating_summary["total_ratings"] or 0)
+    average_rating = float(rating_summary["average_rating"] or 0)
+    rating_lines = "\n".join(
+        f"{'⭐' * stars}: {rating_distribution.get(stars, 0)}"
+        for stars in range(5, 0, -1)
+    )
+
     text = (
         "📊 <b>إحصائيات SERADJ STORE</b>\n\n"
         f"👥 عدد المستخدمين: {total_users}\n"
@@ -5305,7 +5330,12 @@ async def show_stats(query):
         f"🔄 قيد التنفيذ: {processing_orders}\n"
         f"✅ طلبات مكتملة: {completed_orders}\n"
         f"❌ طلبات مرفوضة: {rejected_orders}\n\n"
-        f"💰 قيمة الطلبات المكتملة: {completed_revenue} DA"
+        f"💰 قيمة الطلبات المكتملة: {completed_revenue} DA\n\n"
+        "⭐ <b>تقييمات المشتركين</b>\n"
+        f"👥 عدد المشتركين الذين قيّموا: {rated_users}\n"
+        f"📝 مجموع التقييمات: {total_ratings}\n"
+        f"⭐ متوسط التقييم: {average_rating:.2f}/5\n"
+        f"{rating_lines}"
     )
 
     await edit_query_message(query, 
@@ -5455,6 +5485,35 @@ async def edit_query_message(query, text, **kwargs):
         return await query.message.reply_text(text, **kwargs)
 
 
+def get_public_rating_summary():
+    """Return aggregate customer ratings for display to all subscribers."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT user_id) AS rated_users, COUNT(*) AS total_ratings, "
+            "COALESCE(AVG(rating), 0) AS average_rating FROM order_ratings"
+        ).fetchone()
+        distribution = {
+            int(item["rating"]): int(item["votes"])
+            for item in conn.execute(
+                "SELECT rating, COUNT(*) AS votes FROM order_ratings GROUP BY rating"
+            ).fetchall()
+        }
+    rated_users = int(row["rated_users"] or 0)
+    total_ratings = int(row["total_ratings"] or 0)
+    average = float(row["average_rating"] or 0)
+    lines = "\n".join(
+        f"{stars} ⭐ : {distribution.get(stars, 0)} تقييم"
+        for stars in range(5, 0, -1)
+    )
+    return (
+        "⭐ <b>تقييمات زبائن SERADJ STORE</b>\n"
+        f"👥 عدد المشتركين الذين قيّموا: {rated_users}\n"
+        f"📝 مجموع التقييمات: {total_ratings}\n"
+        f"⭐ متوسط التقييم: {average:.2f}/5\n\n"
+        f"{lines}"
+    )
+
+
 async def callback_handler(update, context):
     query = update.callback_query
     data = query.data or ""
@@ -5464,7 +5523,16 @@ async def callback_handler(update, context):
     group_order_terminal_action = False
 
     if data.startswith("rate_prompt:"):
-        await query.answer("اختار عدد النجوم اللي تحب تضيّو ⭐", show_alert=True)
+        public_summary = get_public_rating_summary()
+        await query.answer("اختار عدد النجوم اللي تحب تضيّو ⭐")
+        await edit_query_message(
+            query,
+            "❤️ <b>رأيك يهمنا!</b>\nشكراً لاختيارك SERADJ STORE.\n\n"
+            "كيف كانت تجربتك في هذا الطلب؟\nاضغط على النجمة التي تمثل تقييمك.\n\n"
+            + public_summary,
+            parse_mode="HTML",
+            reply_markup=query.message.reply_markup if query.message else None,
+        )
         return
 
     if data.startswith("rate_order:"):
@@ -5494,7 +5562,13 @@ async def callback_handler(update, context):
                 (rated_order_id, user_id, rating, datetime.now(STORE_TZ).strftime("%Y-%m-%d %H:%M:%S")),
             )
         await query.answer("شكراً على تقييمك! ❤️")
-        await edit_query_message(query, f"❤️ شكراً على تقييمك!\nتقييمك: {'⭐' * rating}\n\nنسعد بثقتك في SERADJ STORE.")
+        public_summary = get_public_rating_summary()
+        await edit_query_message(
+            query,
+            f"❤️ شكراً على تقييمك!\nتقييمك: {'⭐' * rating}\n\n"
+            "نسعد بثقتك في SERADJ STORE.\n\n" + public_summary,
+            parse_mode="HTML",
+        )
         return
 
     if data.startswith("qr_buy_confirm:"):
