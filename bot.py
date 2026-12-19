@@ -4940,7 +4940,7 @@ def build_admin_offer_price_panel(offer_id):
         if not offer:
             return None, None
         price_row = conn.execute(
-            "SELECT price_baridi, price_flexy, price_baridi_trader, price_flexy_trader, price_usd, price_usd_trader FROM offers WHERE id=?",
+            "SELECT price_baridi, price_baridi_trader, price_usd, price_usd_trader FROM offers WHERE id=?",
             (offer_id,),
         ).fetchone()
         custom_methods = conn.execute("SELECT * FROM custom_payment_methods ORDER BY id").fetchall()
@@ -4953,7 +4953,6 @@ def build_admin_offer_price_panel(offer_id):
 
     price_buttons = [
         [InlineKeyboardButton(f"{'✅' if get_setting(f'offer_payment_baridi_{offer_id}', '1') == '1' else '🚫'} BaridiMob / CCP — {'إيقاف' if get_setting(f'offer_payment_baridi_{offer_id}', '1') == '1' else 'تفعيل'} لهذا العرض", callback_data=f"offer_base_pay_toggle:{offer_id}:baridi")],
-        [InlineKeyboardButton(f"{'✅' if get_setting(f'offer_payment_flexy_{offer_id}', '1') == '1' else '🚫'} Flexy — {'إيقاف' if get_setting(f'offer_payment_flexy_{offer_id}', '1') == '1' else 'تفعيل'} لهذا العرض", callback_data=f"offer_base_pay_toggle:{offer_id}:flexy")],
         [InlineKeyboardButton("👤 الزبون — BaridiMob/CCP", callback_data=f"offer_price_one:{offer_id}:price_baridi")],
         [InlineKeyboardButton("🏪 التاجر — BaridiMob/CCP", callback_data=f"offer_price_one:{offer_id}:price_baridi_trader")],
         [InlineKeyboardButton("💵 سعر الدولار للزبون", callback_data=f"offer_price_usd:{offer_id}:price_usd")],
@@ -4971,8 +4970,7 @@ def build_admin_offer_price_panel(offer_id):
     price_buttons.append([InlineKeyboardButton("🔙 إدارة العرض", callback_data=f"offer_manage:{offer_id}")])
     panel_text = (
         f"💰 تعديل سعر العرض: {offer['name']}\n\n"
-        f"الأسعار الحالية: زبون Baridi {price_row['price_baridi']} DA | زبون Flexy {price_row['price_flexy']} DA\n"
-        f"تاجر Baridi {price_row['price_baridi_trader']} DA | تاجر Flexy {price_row['price_flexy_trader']} DA\n"
+        f"الأسعار الحالية: زبون {price_row['price_baridi']} DA | تاجر {price_row['price_baridi_trader']} DA\n"
         f"دولار الزبون {price_row['price_usd']} USD | دولار التاجر {price_row['price_usd_trader']} USD\n\n"
         "اختار السعر اللي تحب تبدله فقط؛ باقي الأسعار تبقى كما هي:"
     )
@@ -6614,34 +6612,58 @@ async def callback_handler(update, context):
 
     if data.startswith("bulk_price_game:"):
         if not is_admin(user_id):
-            await query.answer("هذه الخاصية للإدارة فقط.", show_alert=True)
-            return
-        try:
-            game_id = int(data.split(":", 1)[1])
+            await query.answer("هذه الخاصية للإدارة فقط.", show_alert=True); return
+        try: game_id = int(data.split(":", 1)[1])
         except (ValueError, IndexError):
-            await query.answer("اللعبة غير صالحة.", show_alert=True)
-            return
+            await query.answer("اللعبة غير صالحة.", show_alert=True); return
         with db() as conn:
             game = conn.execute("SELECT name FROM games WHERE id=?", (game_id,)).fetchone()
-            offers = conn.execute("SELECT name FROM offers WHERE game_id=? ORDER BY CASE WHEN COALESCE(sort_order,0)>0 THEN sort_order ELSE 1000000+id END,id", (game_id,)).fetchall()
-        if not game or not offers:
-            await edit_query_message(query, "لا توجد عروض لهذه اللعبة حتى الآن.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data=f"offers_game:{game_id}")]]))
-            return
-        context.user_data["admin_step"] = "bulk_game_prices"
+            total = conn.execute("SELECT COUNT(*) FROM offers WHERE game_id=?", (game_id,)).fetchone()[0]
+        if not game or not total:
+            await edit_query_message(query, "لا توجد عروض لهذه اللعبة.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data=f"offers_game:{game_id}")]])); return
         context.user_data["bulk_price_game_id"] = game_id
-        names = "\n".join(f"• {r['name']}" for r in offers)
-        await edit_query_message(query, 
-            f"📝 تحديث أسعار {game['name']} دفعة واحدة\n\n"
-            "أرسل كل عرض في سطر بهذا الترتيب:\n"
-            "اسم العرض | زبون DA | تاجر DA | زبون USD | تاجر USD\n\n"
-            "مثال: 100 Diamonds | 240 | 220 | 0 | 0\n"
-            "إذا كان السعر بالدينار، ضع 0 في الدولار ليُحسب تلقائياً بسعر شراء الدولار.\n"
-            "إذا كان السعر بالدولار، ضع 0 في الدينار ليُحسب تلقائياً بسعر بيع الدولار.\n"
-            "لكل فئة (زبون/تاجر) أدخل عملة واحدة فقط، والثانية 0.\n"
-            "سعر Flexy يُحسب تلقائياً (+18%).\n\n"
-            f"العروض المسجلة حالياً:\n{names}\n\nأرسل /cancel للإلغاء."
-        )
-        return
+        buttons = [
+            [InlineKeyboardButton("🎮 تعديل جميع عروض اللعبة", callback_data=f"bulk_scope_game:{game_id}")],
+            [InlineKeyboardButton("🖥️ تعديل عروض سيرفر معيّن", callback_data=f"bulk_scope_servers:{game_id}")],
+            [InlineKeyboardButton("📦 تعديل عرض واحد", callback_data=f"bulk_scope_offer:{game_id}")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data=f"offers_game:{game_id}")],
+        ]
+        await edit_query_message(query, f"💰 تعديل أسعار {game['name']}\n\nاختار نطاق التعديل:", reply_markup=InlineKeyboardMarkup(buttons)); return
+
+    if data.startswith("bulk_scope_servers:"):
+        if not is_admin(user_id): await query.answer("للإدارة فقط.", show_alert=True); return
+        game_id = int(data.split(":",1)[1])
+        with db() as conn:
+            methods = conn.execute("SELECT rm.id,rm.title,COUNT(o.id) AS total FROM recharge_methods rm LEFT JOIN offers o ON o.recharge_method_id=rm.id AND o.game_id=rm.game_id WHERE rm.game_id=? GROUP BY rm.id,rm.title ORDER BY rm.id", (game_id,)).fetchall()
+        buttons = [[InlineKeyboardButton(f"🖥️ {r['title']} ({r['total']} عرض)", callback_data=f"bulk_scope_method:{game_id}:{r['id']}")] for r in methods if r['total']]
+        buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data=f"bulk_price_game:{game_id}")])
+        await edit_query_message(query, "اختار السيرفر/طريقة الشحن التي تريد تعديل عروضها فقط:", reply_markup=InlineKeyboardMarkup(buttons)); return
+
+    if data.startswith("bulk_scope_game:") or data.startswith("bulk_scope_method:"):
+        if not is_admin(user_id): await query.answer("للإدارة فقط.", show_alert=True); return
+        bits=data.split(":")
+        game_id=int(bits[1]); method_id=int(bits[2]) if bits[0]=="bulk_scope_method" else None
+        with db() as conn:
+            game=conn.execute("SELECT name FROM games WHERE id=?",(game_id,)).fetchone()
+            if method_id:
+                method=conn.execute("SELECT title FROM recharge_methods WHERE id=? AND game_id=?",(method_id,game_id)).fetchone()
+                offers=conn.execute("SELECT id,name FROM offers WHERE game_id=? AND recharge_method_id=? ORDER BY COALESCE(sort_order,999999),id",(game_id,method_id)).fetchall()
+            else:
+                method=None; offers=conn.execute("SELECT id,name FROM offers WHERE game_id=? ORDER BY COALESCE(sort_order,999999),id",(game_id,)).fetchall()
+        if not game or not offers:
+            await edit_query_message(query,"ما كاين حتى عرض في النطاق المختار."); return
+        context.user_data.update({"admin_step":"bulk_game_prices","bulk_price_game_id":game_id,"bulk_price_method_id":method_id})
+        names="\n".join(f"• {r['name']}" for r in offers)
+        scope=f"السيرفر: {method['title']}" if method else "كل سيرفرات اللعبة"
+        await edit_query_message(query, f"📝 تحديث الأسعار — {game['name']}\n{scope}\n\nأرسل كل عرض في سطر بهذا الترتيب:\nاسم العرض | زبون DA | تاجر DA | زبون USD | تاجر USD\n\nمثال: 100 Diamonds | 240 | 220 | 1.00 | 0.90\nأدخل الأسعار الأربعة مباشرة، ولا تستعمل 0 إلا إذا كان السعر فعلاً مجانياً.\n\nالعروض المطلوبة:\n{names}\n\nأرسل /cancel للإلغاء."); return
+
+    if data.startswith("bulk_scope_offer:"):
+        if not is_admin(user_id): await query.answer("للإدارة فقط.", show_alert=True); return
+        game_id=int(data.split(":",1)[1])
+        with db() as conn: offers=conn.execute("SELECT id,name FROM offers WHERE game_id=? ORDER BY COALESCE(sort_order,999999),id",(game_id,)).fetchall()
+        buttons=[[InlineKeyboardButton(f"📦 {r['name']}",callback_data=f"edit_offer:{r['id']}")] for r in offers]
+        buttons.append([InlineKeyboardButton("🔙 رجوع",callback_data=f"bulk_price_game:{game_id}")])
+        await edit_query_message(query,"اختار العرض الذي تريد تعديل أسعاره:",reply_markup=InlineKeyboardMarkup(buttons)); return
 
     if data == "price_menu_offers":
         if not is_admin(user_id):
@@ -10719,75 +10741,48 @@ async def text_handler(update, context):
 
         if step == "bulk_game_prices":
             game_id = context.user_data.get("bulk_price_game_id")
+            method_id = context.user_data.get("bulk_price_method_id")
             if not game_id:
                 context.user_data.pop("admin_step", None)
-                await message.reply_text("❌ انتهت جلسة تحديث الأسعار. افتحها من جديد.", reply_markup=admin_keyboard())
-                return
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
-            parsed = []
-            errors = []
+                await message.reply_text("❌ انتهت جلسة تحديث الأسعار. افتحها من جديد.", reply_markup=admin_keyboard()); return
             with db() as conn:
-                db_offers = conn.execute("SELECT id,name FROM offers WHERE game_id=?", (int(game_id),)).fetchall()
-            by_name = {str(r["name"]).strip().casefold(): r for r in db_offers}
-            seen = set()
-            for line_no, line in enumerate(lines, 1):
-                parts = [part.strip() for part in line.split("|")]
-                if len(parts) != 5:
-                    errors.append(f"السطر {line_no}: لازم 5 خانات مفصولة بـ |.")
-                    continue
-                name = parts[0]
-                row = by_name.get(name.casefold())
+                if method_id:
+                    db_offers=conn.execute("SELECT id,name FROM offers WHERE game_id=? AND recharge_method_id=?",(int(game_id),int(method_id))).fetchall()
+                else:
+                    db_offers=conn.execute("SELECT id,name FROM offers WHERE game_id=?",(int(game_id),)).fetchall()
+            by_name={str(r["name"]).strip().casefold():r for r in db_offers}; parsed=[]; errors=[]; seen=set()
+            for line_no,line in enumerate([x.strip() for x in text.splitlines() if x.strip()],1):
+                parts=[x.strip() for x in line.split("|")]
+                if len(parts)!=5:
+                    errors.append(f"السطر {line_no}: لازم اسم العرض و4 أسعار مفصولة بـ |."); continue
+                row=by_name.get(parts[0].casefold())
                 if not row:
-                    errors.append(f"السطر {line_no}: اسم العرض غير موجود: {name}")
-                    continue
-                offer_id = int(row["id"])
-                if offer_id in seen:
-                    errors.append(f"السطر {line_no}: العرض مكرر: {name}")
-                    continue
+                    errors.append(f"السطر {line_no}: العرض غير موجود ضمن النطاق: {parts[0]}"); continue
+                oid=int(row["id"])
+                if oid in seen:
+                    errors.append(f"السطر {line_no}: العرض مكرر: {parts[0]}"); continue
                 try:
-                    values = [Decimal(v.replace(",", ".")) for v in parts[1:]]
-                    if any((not v.is_finite()) or v < 0 or v > Decimal("100000000") for v in values):
-                        raise InvalidOperation
-                    retail_da, trader_da, retail_usd, trader_usd = values
-                    # One source currency per account tier; zero means auto-convert counterpart.
-                    if (retail_da == 0 and retail_usd == 0) or (trader_da == 0 and trader_usd == 0):
-                        raise ValueError("كل فئة لازم يكون عندها سعر واحد على الأقل.")
-                    if retail_da > 0 and retail_usd > 0:
-                        raise ValueError("الزبون: خلي DA أو USD صفراً، ماشي الاثنين معاً.")
-                    if trader_da > 0 and trader_usd > 0:
-                        raise ValueError("التاجر: خلي DA أو USD صفراً، ماشي الاثنين معاً.")
-                    if retail_da != retail_da.to_integral_value() or trader_da != trader_da.to_integral_value():
-                        raise ValueError("أسعار DA لازم تكون أعداداً صحيحة.")
-                except (InvalidOperation, ValueError) as exc:
-                    errors.append(f"السطر {line_no} ({name}): {exc or 'سعر غير صالح'}")
-                    continue
-                parsed.append((offer_id, int(retail_da), int(round(retail_da * Decimal("1.18"))), int(trader_da), int(round(trader_da * Decimal("1.18"))), float(retail_usd), float(trader_usd)))
-                seen.add(offer_id)
-            missing = [str(r["name"]) for r in db_offers if int(r["id"]) not in seen]
-            if missing:
-                errors.append("العروض الناقصة من القائمة: " + "، ".join(missing[:30]))
+                    vals=[Decimal(v.replace(",",".")) for v in parts[1:]]
+                    if any(not v.is_finite() or v<0 or v>Decimal("100000000") for v in vals): raise InvalidOperation
+                    if vals[0]!=vals[0].to_integral_value() or vals[1]!=vals[1].to_integral_value(): raise ValueError("أسعار DA لازم تكون أعداد صحيحة.")
+                except (InvalidOperation,ValueError) as exc:
+                    errors.append(f"السطر {line_no} ({parts[0]}): {exc or 'سعر غير صالح'}"); continue
+                parsed.append((oid,int(vals[0]),int(vals[1]),float(vals[2]),float(vals[3]))); seen.add(oid)
+            missing=[str(r["name"]) for r in db_offers if int(r["id"]) not in seen]
+            if missing: errors.append("العروض الناقصة: "+"، ".join(missing[:30]))
             if errors:
-                await message.reply_text("❌ لم يتم تغيير أي سعر بسبب أخطاء في القائمة:\n\n" + "\n".join(errors[:20]) + "\n\nصحح القائمة وأعد إرسالها. /cancel للإلغاء.")
-                return
+                await message.reply_text("❌ لم يتم تغيير أي سعر:\n\n"+"\n".join(errors[:20])+"\n\nصحح القائمة وأعد إرسالها، أو /cancel للإلغاء."); return
             if not parsed:
-                await message.reply_text("❌ القائمة فارغة. أرسل سطرًا واحدًا على الأقل.")
-                return
+                await message.reply_text("❌ القائمة فارغة."); return
             with db() as conn:
-                for item in parsed:
-                    conn.execute(
-                        "UPDATE offers SET price_baridi=?, price_flexy=?, price_baridi_trader=?, price_flexy_trader=?, price_usd=?, price_usd_trader=? WHERE id=? AND game_id=?",
-                        (*item[1:], item[0], int(game_id))
-                    )
-            context.user_data.pop("admin_step", None)
-            context.user_data.pop("bulk_price_game_id", None)
-            await message.reply_text(
-                f"✅ تم تحديث أسعار {len(parsed)} عرض بنجاح.\n"
-                f"💵 سعر شراء الدولار: {usd_buy_rate()} DA\n"
-                f"💱 سعر بيع الدولار: {usd_sell_rate()} DA\n"
-                "أسعار Flexy محسوبة تلقائياً (+18%).",
-                reply_markup=admin_keyboard()
-            )
-            return
+                conn.execute("BEGIN IMMEDIATE")
+                for oid,retail_da,trader_da,retail_usd,trader_usd in parsed:
+                    if method_id:
+                        conn.execute("UPDATE offers SET price_baridi=?,price_baridi_trader=?,price_usd=?,price_usd_trader=? WHERE id=? AND game_id=? AND recharge_method_id=?",(retail_da,trader_da,retail_usd,trader_usd,oid,int(game_id),int(method_id)))
+                    else:
+                        conn.execute("UPDATE offers SET price_baridi=?,price_baridi_trader=?,price_usd=?,price_usd_trader=? WHERE id=? AND game_id=?",(retail_da,trader_da,retail_usd,trader_usd,oid,int(game_id)))
+            context.user_data.pop("admin_step",None); context.user_data.pop("bulk_price_game_id",None); context.user_data.pop("bulk_price_method_id",None)
+            await message.reply_text(f"✅ تم تحديث أسعار {len(parsed)} عرض بنجاح.\n\nالأسعار المحفوظة: زبون DA، تاجر DA، زبون USD، تاجر USD.\nلم يتم تعديل أي سيرفر أو عرض خارج النطاق المختار.",reply_markup=admin_keyboard()); return
 
         if step in ("set_usd_exchange_rate", "set_usd_sell_rate", "set_usd_buy_rate"):
             try:
@@ -11203,18 +11198,8 @@ async def text_handler(update, context):
                 await message.reply_text("❌ انتهت جلسة تعديل السعر. أعد فتح العرض.")
                 return
             with db() as conn:
-                # A USD price is a separate source currency: clear the matching
-                # DZD source price so the USD amount can be used for conversion.
-                if column == "price_usd":
-                    conn.execute(
-                        "UPDATE offers SET price_usd=?, price_baridi=0, price_flexy=0 WHERE id=?",
-                        (float(new_price), int(offer_id)),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE offers SET price_usd_trader=?, price_baridi_trader=0, price_flexy_trader=0 WHERE id=?",
-                        (float(new_price), int(offer_id)),
-                    )
+                # Update only the selected USD field; keep the other three prices unchanged.
+                conn.execute(f"UPDATE offers SET {column}=? WHERE id=?", (float(new_price), int(offer_id)))
                 result = conn.execute("SELECT changes() AS changed").fetchone()
                 offer_name = conn.execute("SELECT name FROM offers WHERE id=?", (int(offer_id),)).fetchone()
             context.user_data.pop("admin_step", None)
@@ -11242,14 +11227,9 @@ async def text_handler(update, context):
                 context.user_data.pop("admin_step", None)
                 await message.reply_text("❌ انتهت جلسة تعديل السعر. افتح تعديل سعر العرض من جديد.")
                 return
-            flexy_column = "price_flexy" if column == "price_baridi" else "price_flexy_trader"
             with db() as conn:
-                usd_column = "price_usd" if column == "price_baridi" else "price_usd_trader"
-                # A newly entered DZD price becomes the active source price; clear any old USD override.
-                result = conn.execute(
-                    f"UPDATE offers SET {column}=?, {flexy_column}=?, {usd_column}=0 WHERE id=?",
-                    (new_price, int(round(new_price * 1.18)), offer_id),
-                )
+                # Update only the selected DA field; preserve the other price fields.
+                result = conn.execute(f"UPDATE offers SET {column}=? WHERE id=?", (new_price, offer_id))
                 offer_name_row = conn.execute("SELECT name FROM offers WHERE id=?", (offer_id,)).fetchone()
             context.user_data.pop("admin_step", None)
             context.user_data.pop("pending_offer_id", None)
@@ -11259,7 +11239,7 @@ async def text_handler(update, context):
             else:
                 panel_text, panel_markup = build_admin_offer_price_panel(int(offer_id))
                 await message.reply_text(
-                    f"✅ تم تعديل سعر BaridiMob إلى {new_price} DA للعرض {offer_name_row['name']}، وتم حساب سعر Flexy تلقائيًا (+18%).\n\n{panel_text or ''}",
+                    f"✅ تم تعديل السعر إلى {new_price} DA للعرض {offer_name_row['name']}.\n\n{panel_text or ''}",
                     reply_markup=panel_markup or admin_keyboard()
                 )
             return
@@ -11271,17 +11251,14 @@ async def text_handler(update, context):
             if len(parts) != 2:
                 await message.reply_text(
                     "❌ الصيغة غير صحيحة.\n\n"
-                    "ابعث سعرين فقط: سعر الزبون BaridiMob | سعر التاجر BaridiMob.\n"
-                    "مثال: 750 | 650\nسيُحسب Flexy تلقائيًا بإضافة 18%."
+                    "ابعث سعرين فقط: سعر الزبون DA | سعر التاجر DA.\n"
+                    "مثال: 750 | 650"
                 )
                 return
 
             try:
                 price_baridi = int(parts[0])
                 price_baridi_trader = int(parts[1])
-                price_flexy = int(round(price_baridi * 1.18))
-                price_flexy_trader = int(round(price_baridi_trader * 1.18))
-
                 if min(price_baridi, price_baridi_trader) < 0:
                     raise ValueError
             except ValueError:
@@ -11296,12 +11273,10 @@ async def text_handler(update, context):
                 result = conn.execute(
                     """
                     UPDATE offers
-                    SET price_baridi = ?, price_flexy = ?,
-                        price_baridi_trader = ?, price_flexy_trader = ?,
-                        price_usd = 0, price_usd_trader = 0
+                    SET price_baridi = ?, price_baridi_trader = ?
                     WHERE id = ?
                     """,
-                    (price_baridi, price_flexy, price_baridi_trader, price_flexy_trader, offer_id),
+                    (price_baridi, price_baridi_trader, offer_id),
                 )
 
                 if result.rowcount == 0:
@@ -11315,9 +11290,8 @@ async def text_handler(update, context):
             panel_text, panel_markup = build_admin_offer_price_panel(int(offer_id)) if offer_id else (None, None)
             await message.reply_text(
                 "✅ تم تعديل الأسعار بنجاح.\n\n"
-                f"🏦 BaridiMob/CCP: {price_baridi} DA\n"
-                f"📱 Flexy (محسوب +18%): {price_flexy} DA\n"
-                f"🏪 للتاجر — BaridiMob/CCP: {price_baridi_trader} DA | Flexy (محسوب +18%): {price_flexy_trader} DA\n\n{panel_text or ''}",
+                f"👤 الزبون: {price_baridi} DA\n"
+                f"🏪 التاجر: {price_baridi_trader} DA\n\n{panel_text or ''}",
                 reply_markup=panel_markup or ReplyKeyboardMarkup(ADMIN_PANEL_MENU, resize_keyboard=True),
             )
             return
