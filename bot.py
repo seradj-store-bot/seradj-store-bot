@@ -8559,14 +8559,10 @@ async def callback_handler(update, context):
             conn.execute("UPDATE orders SET status = ? WHERE id = ?", (new_status, order_id))
 
         status_text = status_label(new_status)
-        # Generate and persist one stable 10-character public reference per order.
+        # Restore the original sequential public order reference (e.g. REQ000758).
+        order_ref = f"REQ{int(order_id):06d}"
         with db() as conn:
-            ref_row = conn.execute("SELECT public_order_ref FROM orders WHERE id=?", (order_id,)).fetchone()
-            order_ref = str(ref_row["public_order_ref"] or "") if ref_row else ""
-            if not re.fullmatch(r"[A-Za-z0-9]{10}", order_ref):
-                alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-                order_ref = "".join(secrets.choice(alphabet) for _ in range(10))
-                conn.execute("UPDATE orders SET public_order_ref=? WHERE id=?", (order_ref, order_id))
+            conn.execute("UPDATE orders SET public_order_ref=? WHERE id=?", (order_ref, order_id))
         game_name = order["game_name"] or "غير محددة"
         offer_name = order["offer_name"] or "غير محدد"
         payment_method = order["payment_method"] or "غير محددة"
@@ -8627,11 +8623,7 @@ async def callback_handler(update, context):
                         set_setting("bot_username", bot_username)
                 rating_rows = [
                     [InlineKeyboardButton("⭐ رأيك يهمنا! قيّم تجربتك", callback_data=f"rate_prompt:{order_id}")],
-                    [InlineKeyboardButton("☆", callback_data=f"rate_order:{order_id}:1"),
-                     InlineKeyboardButton("☆", callback_data=f"rate_order:{order_id}:2"),
-                     InlineKeyboardButton("☆", callback_data=f"rate_order:{order_id}:3"),
-                     InlineKeyboardButton("☆", callback_data=f"rate_order:{order_id}:4"),
-                     InlineKeyboardButton("☆", callback_data=f"rate_order:{order_id}:5")],
+                    [InlineKeyboardButton(f"{stars}\n☆", callback_data=f"rate_order:{order_id}:{stars}") for stars in range(1, 6)],
                 ]
                 if bot_username:
                     rating_rows.append([InlineKeyboardButton("🚀 اشحن وانطلق!", url=f"https://t.me/{bot_username}")])
