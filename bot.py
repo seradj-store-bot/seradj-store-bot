@@ -1885,6 +1885,12 @@ def init_db():
             quantity INTEGER NOT NULL DEFAULT 1,
             unit_price INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS order_ratings (
+            order_id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+            created_at TEXT NOT NULL DEFAULT ''
+        );
         CREATE TABLE IF NOT EXISTS order_verification_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             order_id INTEGER NOT NULL,
@@ -2164,6 +2170,12 @@ def init_db():
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('flexy_sms_source_chat_id','')")
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('ooredoo_sms_channel_id','')")
 
+        # Stable public order reference (10 alphanumeric characters); preserves all existing orders.
+        try:
+            conn.execute("ALTER TABLE orders ADD COLUMN public_order_ref TEXT DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass
+
         # Safe migrations for group order claiming; preserves existing orders.
         for column, definition in (("claimed_by", "INTEGER DEFAULT 0"), ("claimed_name", "TEXT DEFAULT ''")):
             try:
@@ -2214,8 +2226,6 @@ def init_db():
                 "points_used": "INTEGER DEFAULT 0", "platform": "TEXT DEFAULT ''",
                 "wallet_charged": "INTEGER DEFAULT 0", "wallet_refunded": "INTEGER DEFAULT 0",
                 "credit_charged": "INTEGER DEFAULT 0", "credit_refunded": "INTEGER DEFAULT 0",
-                "rating": "INTEGER DEFAULT 0", "rated_at": "TEXT DEFAULT ''",
-                "completed_at": "TEXT DEFAULT ''",
             },
         }
         for table, needed in migrations.items():
@@ -5449,53 +5459,43 @@ async def callback_handler(update, context):
     query = update.callback_query
     data = query.data or ""
     user_id = query.from_user.id
-
-    # Customer service rating: one rating per successfully completed order.
-    if data.startswith("rate_order:"):
-        parts = data.split(":")
-        if len(parts) != 3:
-            await query.answer("تعذر قراءة التقييم.", show_alert=True)
-            return
-        try:
-            rated_order_id, stars = int(parts[1]), int(parts[2])
-        except ValueError:
-            await query.answer("تقييم غير صالح.", show_alert=True)
-            return
-        if stars < 1 or stars > 5:
-            await query.answer("اختر تقييماً من 1 إلى 5.", show_alert=True)
-            return
-        with db() as conn:
-            rated_order = conn.execute(
-                "SELECT user_id,status,rating FROM orders WHERE id=?", (rated_order_id,)
-            ).fetchone()
-            if not rated_order or int(rated_order["user_id"]) != int(user_id):
-                await query.answer("هذا التقييم لا يخص حسابك.", show_alert=True)
-                return
-            if rated_order["status"] != "completed":
-                await query.answer("يمكن تقييم الطلب بعد إكماله فقط.", show_alert=True)
-                return
-            if int(rated_order["rating"] or 0):
-                await query.answer("سبق لك تقييم هذا الطلب. شكراً لك!", show_alert=True)
-                return
-            conn.execute(
-                "UPDATE orders SET rating=?, rated_at=? WHERE id=? AND user_id=? AND COALESCE(rating,0)=0",
-                (stars, now_text(), rated_order_id, user_id),
-            )
-        await query.answer("شكراً لك! تم تسجيل تقييمك ⭐")
-        try:
-            await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⭐" * stars + "☆" * (5-stars), callback_data=f"rated:{rated_order_id}")]
-            ]))
-        except Exception:
-            pass
-        return
-    if data.startswith("rated:"):
-        await query.answer("تم تسجيل تقييمك، شكراً لثقتك بـ SERADJ STORE!")
-        return
-
     # Default for ordinary section/navigation callbacks; set True only when
     # a group/admin terminal order action is normalized to status:... below.
     group_order_terminal_action = False
+
+    if data.startswith("rate_prompt:"):
+        await query.answer("اختار عدد النجوم اللي تحب تضيّو ⭐", show_alert=True)
+        return
+
+    if data.startswith("rate_order:"):
+        try:
+            _, raw_order_id, raw_rating = data.split(":", 2)
+            rated_order_id, rating = int(raw_order_id), int(raw_rating)
+            if rating < 1 or rating > 5:
+                raise ValueError
+        except (ValueError, TypeError):
+            await query.answer("تقييم غير صالح.", show_alert=True)
+            return
+        with db() as conn:
+            rated_order = conn.execute(
+                "SELECT user_id, status FROM orders WHERE id=?", (rated_order_id,)
+            ).fetchone()
+            if not rated_order or int(rated_order["user_id"]) != int(user_id) or rated_order["status"] != "completed":
+                await query.answer("لا يمكن تقييم هذا الطلب.", show_alert=True)
+                return
+            existing_rating = conn.execute(
+                "SELECT rating FROM order_ratings WHERE order_id=?", (rated_order_id,)
+            ).fetchone()
+            if existing_rating:
+                await query.answer("سبق وقيّمت هذا الطلب، شكراً لك ❤️", show_alert=True)
+                return
+            conn.execute(
+                "INSERT INTO order_ratings(order_id,user_id,rating,created_at) VALUES(?,?,?,?)",
+                (rated_order_id, user_id, rating, datetime.now(STORE_TZ).strftime("%Y-%m-%d %H:%M:%S")),
+            )
+        await query.answer("شكراً على تقييمك! ❤️")
+        await edit_query_message(query, f"❤️ شكراً على تقييمك!\nتقييمك: {'⭐' * rating}\n\nنسعد بثقتك في SERADJ STORE.")
+        return
 
     if data.startswith("qr_buy_confirm:"):
         purchase_key = data.split(":", 1)[1]
@@ -8507,7 +8507,6 @@ async def callback_handler(update, context):
                           o.status, o.points_awarded, o.points_used, o.wallet_charged,
                           o.wallet_refunded, o.credit_charged, o.credit_refunded, o.price,
                           o.currency, o.shipping_receipt_file_id, o.shipping_receipt_file_ids, o.completion_message,
-                          o.created_at, o.completed_at, o.rating,
                           g.name AS game_name, f.name AS offer_name
                    FROM orders o
                    LEFT JOIN games g ON g.id = o.game_id
@@ -8557,13 +8556,17 @@ async def callback_handler(update, context):
                 credential_row = conn.execute("SELECT player_id FROM orders WHERE id = ?", (order_id,)).fetchone()
                 if credential_row and str(credential_row["player_id"] or "").startswith("LOGIN EMAIL:"):
                     conn.execute("UPDATE orders SET player_id = '[تم حذف بيانات الدخول بعد المعالجة]' WHERE id = ?", (order_id,))
-            if new_status == "completed":
-                conn.execute("UPDATE orders SET status = ?, completed_at = ? WHERE id = ?", (new_status, datetime.now(STORE_TZ).strftime("%Y-%m-%d %H:%M:%S"), order_id))
-            else:
-                conn.execute("UPDATE orders SET status = ? WHERE id = ?", (new_status, order_id))
+            conn.execute("UPDATE orders SET status = ? WHERE id = ?", (new_status, order_id))
 
         status_text = status_label(new_status)
-        order_ref = f"REQ{order_id:06d}"
+        # Generate and persist one stable 10-character public reference per order.
+        with db() as conn:
+            ref_row = conn.execute("SELECT public_order_ref FROM orders WHERE id=?", (order_id,)).fetchone()
+            order_ref = str(ref_row["public_order_ref"] or "") if ref_row else ""
+            if not re.fullmatch(r"[A-Za-z0-9]{10}", order_ref):
+                alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                order_ref = "".join(secrets.choice(alphabet) for _ in range(10))
+                conn.execute("UPDATE orders SET public_order_ref=? WHERE id=?", (order_ref, order_id))
         game_name = order["game_name"] or "غير محددة"
         offer_name = order["offer_name"] or "غير محدد"
         payment_method = order["payment_method"] or "غير محددة"
@@ -8622,15 +8625,17 @@ async def callback_handler(update, context):
                     bot_username = (me.username or "").strip().lstrip("@")
                     if bot_username:
                         set_setting("bot_username", bot_username)
-                cta_markup = None
+                rating_rows = [
+                    [InlineKeyboardButton("⭐ رأيك يهمنا! قيّم تجربتك", callback_data=f"rate_prompt:{order_id}")],
+                    [InlineKeyboardButton("☆", callback_data=f"rate_order:{order_id}:1"),
+                     InlineKeyboardButton("☆", callback_data=f"rate_order:{order_id}:2"),
+                     InlineKeyboardButton("☆", callback_data=f"rate_order:{order_id}:3"),
+                     InlineKeyboardButton("☆", callback_data=f"rate_order:{order_id}:4"),
+                     InlineKeyboardButton("☆", callback_data=f"rate_order:{order_id}:5")],
+                ]
                 if bot_username:
-                    cta_markup = InlineKeyboardMarkup([
-                        [InlineKeyboardButton("🚀 اشحن وانطلق!", url=f"https://t.me/{bot_username}")]
-                    ])
-                rating_keyboard = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("⭐" * stars + "☆" * (5-stars), callback_data=f"rate_order:{order_id}:{stars}") for stars in range(1, 6)],
-                    *([[InlineKeyboardButton("🚀 اشحن وانطلق!", url=f"https://t.me/{bot_username}")]] if bot_username else []),
-                ])
+                    rating_rows.append([InlineKeyboardButton("🚀 اشحن وانطلق!", url=f"https://t.me/{bot_username}")])
+                cta_markup = InlineKeyboardMarkup(rating_rows)
                 receipt_file_ids = context.user_data.pop(f"order_receipt_photos:{order_id}", None)
                 if not receipt_file_ids:
                     try:
@@ -8643,13 +8648,13 @@ async def callback_handler(update, context):
                 if len(receipt_file_ids) > 1:
                     media = [InputMediaPhoto(media=fid, caption=customer_notice if i == 0 else None) for i, fid in enumerate(receipt_file_ids[:10])]
                     await context.bot.send_media_group(chat_id=customer_id, media=media)
-                    await context.bot.send_message(chat_id=customer_id, text="🚀 شكراً لثقتك في SERADJ STORE!", reply_markup=rating_keyboard)
+                    await context.bot.send_message(chat_id=customer_id, text="🚀 شكراً لثقتك في SERADJ STORE!", reply_markup=cta_markup or main_keyboard(customer_id))
                 elif receipt_file_ids:
                     await context.bot.send_photo(chat_id=customer_id, photo=receipt_file_ids[0], caption=customer_notice,
-                                                 reply_markup=rating_keyboard)
+                                                 reply_markup=cta_markup or main_keyboard(customer_id))
                 else:
                     await context.bot.send_message(chat_id=customer_id, text=customer_notice,
-                                                   reply_markup=rating_keyboard)
+                                                   reply_markup=cta_markup or main_keyboard(customer_id))
             else:
                 await context.bot.send_message(
                     chat_id=customer_id,
@@ -8679,50 +8684,52 @@ async def callback_handler(update, context):
                             (order["offer_id"],),
                         ).fetchone() if order["offer_id"] else None
                     public_price = int(price_row["retail_price"] or 0) if price_row else int(order["price"] or 0)
-                    # Public group post: mask customer identifiers and show retail price.
+                    price_text = f"{float(order['price'] or 0):g} USD" if str(order["currency"] or "DA").upper() == "USD" else f"{public_price:,} DA"
+                    # Delivery duration only (no date/time) and quantity from order items.
                     with db() as conn:
-                        currency = str(order["currency"] or "DA").upper()
-                        if currency == "USD":
-                            usd_price = conn.execute("SELECT price_usd FROM offers WHERE id=?", (order["offer_id"],)).fetchone() if order["offer_id"] else None
-                            public_price = float(usd_price["price_usd"] or 0) if usd_price else float(order["price"] or 0)
-                            price_text = f"${public_price:,.2f}"
-                        else:
-                            price_text = f"{public_price:,} DA"
-                        # Never expose any customer identity in the public order feed.
-                        # No Telegram ID, username, name, player ID, or account details.
-                        created_value = str(order["created_at"] or "")
-                        completed_value = str(order["completed_at"] or datetime.now(STORE_TZ).strftime("%Y-%m-%d %H:%M:%S"))
-                        def _parse_order_time(value):
-                            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S%z"):
-                                try:
-                                    parsed = datetime.strptime(value, fmt)
-                                    return parsed.replace(tzinfo=STORE_TZ) if parsed.tzinfo is None else parsed.astimezone(STORE_TZ)
-                                except Exception:
-                                    continue
-                            return None
-                        created_dt = _parse_order_time(created_value)
-                        completed_dt = _parse_order_time(completed_value)
-                        elapsed_text = "غير محددة"
-                        if created_dt and completed_dt:
-                            elapsed_seconds = max(0, int((completed_dt-created_dt).total_seconds()))
-                            elapsed_text = f"{elapsed_seconds // 60} دقيقة" if elapsed_seconds >= 60 else f"{elapsed_seconds} ثانية"
-                        month_names = ["يناير", "فبراير", "مارس", "أبريل", "ماي", "جوان", "جويلية", "أوت", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
-                        if completed_dt:
-                            hour = completed_dt.strftime("%I").lstrip("0") or "12"
-                            period = "صباحاً" if completed_dt.hour < 12 else "مساءً"
-                            time_text = f"{completed_dt.day} {month_names[completed_dt.month-1]} {completed_dt.year}، الساعة {hour}:{completed_dt.strftime('%M')} {period} بتوقيت الجزائر"
-                        else:
-                            time_text = "الوقت غير متاح"
-                        quantity_row = conn.execute("SELECT COALESCE(SUM(quantity),0) AS qty FROM order_items WHERE order_id=?", (order_id,)).fetchone()
-                        quantity = max(1, int(quantity_row["qty"] or 0)) if quantity_row else 1
+                        item_row = conn.execute(
+                            "SELECT COALESCE(SUM(quantity), 0) AS quantity FROM order_items WHERE order_id=?",
+                            (order_id,),
+                        ).fetchone()
+                    quantity = int(item_row["quantity"] or 0) if item_row else 0
+                    if quantity <= 0:
+                        quantity = 1
+                    try:
+                        created_dt = datetime.strptime(str(order["created_at"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=STORE_TZ)
+                        elapsed_seconds = max(0, int((datetime.now(STORE_TZ) - created_dt).total_seconds()))
+                    except Exception:
+                        elapsed_seconds = 60
+                    half_minutes = max(1, int((elapsed_seconds + 15) // 30))
+                    if half_minutes <= 2:
+                        elapsed_text = "دقيقة"
+                    elif half_minutes == 3:
+                        elapsed_text = "دقيقة ونصف"
+                    elif half_minutes == 4:
+                        elapsed_text = "دقيقتان"
+                    elif half_minutes == 5:
+                        elapsed_text = "دقيقتان ونصف"
+                    elif half_minutes >= 120:
+                        whole_hours, remaining_half = divmod(half_minutes, 120)
+                        elapsed_text = "ساعة" if whole_hours == 1 else f"{whole_hours} ساعات"
+                        if remaining_half:
+                            elapsed_text += " ونصف" if remaining_half == 1 else " ونصف" if remaining_half < 120 else ""
+                    else:
+                        minutes = half_minutes // 2
+                        elapsed_text = f"{minutes} دقائق" if minutes != 2 else "دقيقتان"
+                        if half_minutes % 2:
+                            elapsed_text = f"{minutes} دقيقة ونصف" if minutes > 1 else "دقيقة ونصف"
+                    product_text = f"{game_name} - {offer_name}"
                     channel_text = (
                         "🎉 عملية شراء جديدة!\n\n"
-                        f"🛒 المنتج: {game_name} - {offer_name}\n"
-                        f"السعر: {price_text}\n"
+                        f"🔢 رقم الطلب: {order_ref}\n"
+                        f"🛒 المنتج: {product_text}\n"
+                        f"💰 السعر: {price_text}\n"
                         f"⭐ الكمية: {quantity}\n"
-                        f"🕒 الوقت: {time_text} (مدة التسليم {elapsed_text})\n"
-                        f"💳 طريقة الدفع: {payment_method}\n"
-                        "✅ تم تسليم الطلب بنجاح"
+                        f"🕒 مدة التسليم: {elapsed_text}\n"
+                        f"💳 طريقة الدفع: {payment_method}\n\n"
+                        "✅ تم إتمام طلبك بنجاح.\n"
+                        + (f"🎁 تمت إضافة {reward_points_granted:g} نقطة مكافأة إلى حسابك.\n" if reward_points_granted else "")
+                        + "❤️ شكراً لثقتك بـ SERADJ STORE!"
                     )
                     # The channel CTA opens the store bot directly; no customer data is published.
                     bot_username = get_setting("bot_username", "").strip().lstrip("@")
@@ -9100,7 +9107,7 @@ async def callback_handler(update, context):
                     caption_text = prefix + broadcast_text
                     if len(caption_text) <= 1024:
                         await context.bot.send_photo(chat_id=recipient, photo=broadcast_photo,
-                            caption=caption_text, caption_entities=kwargs.get("entities"), reply_markup=keyboard)
+                            caption=caption_text, reply_markup=keyboard)
                     else:
                         await context.bot.send_photo(chat_id=recipient, photo=broadcast_photo)
                         await context.bot.send_message(chat_id=recipient, text=caption_text,
@@ -9131,9 +9138,7 @@ async def callback_handler(update, context):
                 if broadcast_photo:
                     if len(broadcast_text) <= 1024:
                         await context.bot.send_photo(chat_id=channel_id, photo=broadcast_photo,
-                            caption=broadcast_text,
-                            caption_entities=[MessageEntity.de_json(item, context.bot) for item in raw_entities] if raw_entities else None,
-                            reply_markup=keyboard)
+                            caption=broadcast_text, reply_markup=keyboard)
                     else:
                         await context.bot.send_photo(chat_id=channel_id, photo=broadcast_photo)
                         await context.bot.send_message(chat_id=channel_id, text=broadcast_text, reply_markup=keyboard)
