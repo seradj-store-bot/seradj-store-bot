@@ -6036,6 +6036,14 @@ async def callback_handler(update, context):
         context.user_data["flexy_admin_step"] = "channel"
         await query.message.reply_text("لتعيين القناة: أرسل هنا رسالة مُعاد توجيهها من القناة الخاصة. لازم يكون البوت مشرفًا فيها مع صلاحية نشر الرسائل.\nللإلغاء أرسل /cancel.")
         return
+    if data == "flexy_set_phone":
+        context.user_data["flexy_admin_step"] = "phone"
+        await query.message.reply_text(
+            "أرسل رقم الفليكسي الذي تريد إظهاره في رسائل التعبئة المنشورة.\n"
+            "مثال: 0550123456 أو +213550123456\n"
+            "أرسل 0 لحذف الرقم من الرسائل، أو /cancel للإلغاء."
+        )
+        return
     if data == "flexy_subscribers":
         with db() as conn:
             rows = conn.execute("SELECT slot,user_id,active,balance FROM flexy_subscribers ORDER BY slot").fetchall()
@@ -9453,17 +9461,20 @@ def flexy_parse_sms(text):
 async def flexy_admin_panel(message):
     percent = get_setting("flexy_deduction_percent", "0")
     channel = get_setting("flexy_channel_id", "")
+    flexy_phone = get_setting("flexy_display_phone_number", "").strip()
     with db() as conn:
         rows = conn.execute("SELECT slot,user_id,active,balance FROM flexy_subscribers ORDER BY slot").fetchall()
     active_count = sum(1 for r in rows if r["active"])
     body = ("💳 إدارة الفليكسي\n\n"
             f"📉 نسبة الاقتطاع الحالية: {percent}%\n"
             f"📢 قناة التعبئات: {channel or 'غير معيّنة'}\n"
+            f"📱 رقم الفليكسي في الرسائل: {flexy_phone or 'غير معيّن'}\n"
             f"👥 المشتركين المعرّفين: {len(rows)} | النشطين: {active_count}\n\n"
             "اختر العملية:")
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("📉 تعديل نسبة الاقتطاع", callback_data="flexy_set_percent")],
         [InlineKeyboardButton("📢 تعيين قناة التعبئات", callback_data="flexy_set_channel_help")],
+        [InlineKeyboardButton("📱 تعيين رقم الفليكسي في الرسائل", callback_data="flexy_set_phone")],
         [InlineKeyboardButton("👥 إدارة المشتركين 1-10", callback_data="flexy_subscribers")],
         [InlineKeyboardButton("💰 الأرصدة والسجل", callback_data="flexy_balances")],
         [InlineKeyboardButton("🔙 لوحة الإدارة", callback_data="adm_home")],
@@ -9601,11 +9612,14 @@ async def forward_ooredoo_sms(update, context, raw_text):
         if not buttons:
             buttons = [[InlineKeyboardButton("لا يوجد مشترك نشط", callback_data="flexy_noop")]]
 
+        display_phone = get_setting("flexy_display_phone_number", "").strip()
+        phone_line = f"📞 رقم الفليكسي: {display_phone}\n" if display_phone else ""
         await context.bot.send_message(
             chat_id=int(output_channel),
             text=(
                 f"📥 تعبئة فليكسي جديدة\n"
-                f"📱 المصدر: {sim_label}\n\n"
+                f"📱 المصدر: {sim_label}\n"
+                f"{phone_line}\n"
                 f"💰 المبلغ: {amount:g} DA\n"
                 f"🕒 التاريخ والوقت: {created}\n\n"
                 "اختر المشترك لإضافة الرصيد إليه:"
@@ -9717,8 +9731,10 @@ async def flexy_receive_sms(update, context):
             buttons.append([InlineKeyboardButton(display_name, callback_data=f"flexy_credit:{event_id}:{slot}")])
         if not buttons:
             buttons = [[InlineKeyboardButton("لا يوجد مشترك نشط", callback_data="flexy_noop")]]
+        display_phone = get_setting("flexy_display_phone_number", "").strip()
+        phone_line = f"📞 رقم الفليكسي: {display_phone}\n" if display_phone else ""
         await context.bot.send_message(chat_id=int(channel_id),
-            text=(f"📥 تعبئة فليكسي جديدة\n\n💰 المبلغ: {amount} DA\n🕒 التاريخ والوقت: {created}\n\nاختر المشترك لإضافة الرصيد إليه:"),
+            text=(f"📥 تعبئة فليكسي جديدة\n{phone_line}\n💰 المبلغ: {amount} DA\n🕒 التاريخ والوقت: {created}\n\nاختر المشترك لإضافة الرصيد إليه:"),
             reply_markup=InlineKeyboardMarkup(buttons))
         logger.info("Flexy: published event_id=%s amount=%s to channel_id=%s", event_id, amount, channel_id)
         await send_system_log(context.bot, f"📥 تم التعرف على تعبئة Flexy ونشرها.\nالمبلغ: {amount} DA\nرقم المنشور: {msg.message_id}\nمعرّف العملية: {event_id}", "SUCCESS")
@@ -10119,6 +10135,28 @@ async def text_handler(update, context):
             await message.reply_text(f"✅ تم ربط قناة SMS كمصدر للتعبئات: {getattr(source_chat, 'title', 'قناة خاصة')}\nتأكد أن بوت SERADJ STORE مشرف في قناة المصدر.")
         else:
             await message.reply_text("❌ لم أتعرف على القناة. حوّل رسالة مباشرة من قناة SMS (Forward)، وليس نسخًا ولصقًا. /cancel للإلغاء.")
+        return
+    if is_admin(user_id) and context.user_data.get("flexy_admin_step") == "phone":
+        if text.lower() == "/cancel":
+            context.user_data.pop("flexy_admin_step", None)
+            await message.reply_text("تم إلغاء تعيين رقم الفليكسي.")
+            return
+        if text == "0" or text.lower() in ("حذف", "مسح", "none", "off"):
+            set_setting("flexy_display_phone_number", "")
+            context.user_data.pop("flexy_admin_step", None)
+            await message.reply_text("✅ تم حذف رقم الفليكسي من رسائل التعبئة.")
+            return
+        compact_phone = re.sub(r"[\s()-]", "", text)
+        digits_only = compact_phone[1:] if compact_phone.startswith("+") else compact_phone
+        if not digits_only.isdigit() or not (8 <= len(digits_only) <= 15):
+            await message.reply_text(
+                "❌ رقم غير صالح. أرسل رقمًا من 8 إلى 15 رقمًا، مع + اختياريًا.\n"
+                "مثال: 0550123456 أو +213550123456. أرسل /cancel للإلغاء."
+            )
+            return
+        set_setting("flexy_display_phone_number", text.strip())
+        context.user_data.pop("flexy_admin_step", None)
+        await message.reply_text(f"✅ تم حفظ رقم الفليكسي: {text.strip()}\nسيظهر في رسائل التعبئة الجديدة.")
         return
     if is_admin(user_id) and context.user_data.get("flexy_admin_step") == "percent":
         try:
