@@ -9472,7 +9472,7 @@ async def flexy_admin_panel(message):
 
 
 def ooredoo_parse_sms(text):
-    """Recognize Ooredoo SIM 2 recharge confirmations and return the amount."""
+    """Recognize valid Ooredoo recharge confirmations from either SIM slot."""
     raw = (text or "").strip()
     if not raw:
         return None
@@ -9485,7 +9485,7 @@ def ooredoo_parse_sms(text):
     )
     if not sender_match:
         return None
-    if not re.search(r"\bSIM\s*2\s*/\s*Ooredoo\b", raw[:500], re.IGNORECASE):
+    if not re.search(r"\bSIM\s*[12]\s*/\s*Ooredoo\b", raw[:500], re.IGNORECASE):
         return None
     transaction_match = re.search(
         r"(?:Numero\s+de\s+l['’]operation|N(?:°|o|um[eé]ro)\s*(?:de\s*)?(?:transaction|op[eé]ration))\s*[:#-]?\s*[A-Z0-9-]{5,}",
@@ -9511,28 +9511,30 @@ def ooredoo_parse_sms(text):
 
 
 async def forward_ooredoo_sms(update, context, raw_text):
-    """Create an interactive Flexy-wallet credit event for a valid Ooredoo SIM 2 SMS."""
+    """Publish a valid Ooredoo SIM 1 or SIM 2 recharge to the shared Ooredoo channel."""
     msg = update.effective_message
     chat = update.effective_chat
     amount = ooredoo_parse_sms(raw_text)
     if amount is None:
         return False
 
-    # Ooredoo uses its separately configured output channel, but the same
-    # subscriber-selection and wallet-credit workflow as ordinary Flexy SMS.
+    # Both Ooredoo SIM slots use one output channel and the existing
+    # subscriber-selection / deduction workflow.
+    sim_match = re.search(r"\bSIM\s*([12])\s*/\s*Ooredoo\b", raw_text[:500], re.IGNORECASE)
+    sim_label = f"SIM {sim_match.group(1)} / Ooredoo" if sim_match else "Ooredoo"
     output_channel = get_setting("ooredoo_sms_channel_id", "").strip()
     if not output_channel:
-        logger.error("Ooredoo SIM 2 SMS matched but output channel is not configured")
+        logger.error("Ooredoo %s SMS matched but output channel is not configured", sim_label)
         await send_system_log(
             context.bot,
-            "⚠️ تم التعرف على تعبئة Ooredoo SIM 2 لكن قناة الإخراج غير معيّنة.\n"
+            f"⚠️ تم التعرف على تعبئة {sim_label} لكن قناة الإخراج غير معيّنة.\n"
             f"المبلغ: {amount:g} DA\nالمصدر: {chat.id}",
             "WARNING",
         )
         return True
 
     sender_match = re.search(
-        r"^\\s*💬\\s*(\\d{3,5}|\\+213656609796|0656609796)",
+        r"^\s*💬\s*(\d{3,5}|\+213656609796|0656609796)",
         raw_text,
         re.IGNORECASE,
     )
@@ -9540,7 +9542,7 @@ async def forward_ooredoo_sms(update, context, raw_text):
 
     # Match the timestamp displayed by SMS Bot; if unavailable, use receipt time.
     received_at = datetime.now(STORE_TZ)
-    sms_time_match = re.search(r"🕒\\s*(\\d{1,2}):(\\d{2})", raw_text)
+    sms_time_match = re.search(r"🕒\s*(\d{1,2}):(\d{2})", raw_text)
     if sms_time_match:
         sms_hour, sms_minute = map(int, sms_time_match.groups())
         if 0 <= sms_hour <= 23 and 0 <= sms_minute <= 59:
@@ -9563,7 +9565,7 @@ async def forward_ooredoo_sms(update, context, raw_text):
 
             if existing_event and existing_event["status"] != "pending":
                 logger.info(
-                    "Ooredoo SIM 2 duplicate ignored chat_id=%s message_id=%s event_id=%s status=%s",
+                    "Ooredoo duplicate ignored chat_id=%s message_id=%s event_id=%s status=%s",
                     chat.id, msg.message_id, existing_event["id"], existing_event["status"]
                 )
                 return True
@@ -9602,7 +9604,8 @@ async def forward_ooredoo_sms(update, context, raw_text):
         await context.bot.send_message(
             chat_id=int(output_channel),
             text=(
-                f"📥 تعبئة فليكسي جديدة\n\n"
+                f"📥 تعبئة فليكسي جديدة\n"
+                f"📱 المصدر: {sim_label}\n\n"
                 f"💰 المبلغ: {amount:g} DA\n"
                 f"🕒 التاريخ والوقت: {created}\n\n"
                 "اختر المشترك لإضافة الرصيد إليه:"
@@ -9610,21 +9613,21 @@ async def forward_ooredoo_sms(update, context, raw_text):
             reply_markup=InlineKeyboardMarkup(buttons),
         )
         logger.info(
-            "Ooredoo SIM 2 interactive credit published event_id=%s amount=%s channel_id=%s",
-            event_id, amount, output_channel
+            "Ooredoo %s interactive credit published event_id=%s amount=%s channel_id=%s",
+            sim_label, event_id, amount, output_channel
         )
         await send_system_log(
             context.bot,
-            f"📥 تم نشر تعبئة Ooredoo SIM 2 لاختيار المشترك.\n"
+            f"📥 تم نشر تعبئة {sim_label} لاختيار المشترك.\n"
             f"المبلغ: {amount:g} DA\nرقم المنشور: {msg.message_id}\n"
             f"معرّف العملية: {event_id}",
             "SUCCESS",
         )
     except Exception as exc:
-        logger.exception("Ooredoo SIM 2 processing/publishing failed")
+        logger.exception("Ooredoo %s processing/publishing failed", sim_label)
         await send_system_log(
             context.bot,
-            f"❌ فشل معالجة/نشر تعبئة Ooredoo SIM 2.\n"
+            f"❌ فشل معالجة/نشر تعبئة {sim_label}.\n"
             f"رقم المنشور: {msg.message_id}\nالخطأ: {str(exc)[:900]}",
             "ERROR",
         )
@@ -9747,8 +9750,8 @@ async def set_ooredoo_channel_command(update, context):
         return
     context.user_data["ooredoo_channel_setup"] = True
     await update.effective_message.reply_text(
-        "حوّل (Forward) أي منشور من قناة Ooredoo الثانية إلى هنا.\n"
-        "سأحفظ معرّفها كقناة مستقلة لرسائل SIM 2. تأكد أن البوت مشرف فيها وله صلاحية النشر.\n"
+        "حوّل (Forward) أي منشور من قناة SMS التي تصلها رسائل شريحتي Ooredoo إلى هنا.\n"
+        "سأحفظ هذه القناة كوجهة مشتركة لتعبئات SIM 1 وSIM 2. تأكد أن البوت مشرف فيها وله صلاحية النشر.\n"
         "للإلغاء أرسل /cancel."
     )
 
@@ -10034,7 +10037,7 @@ async def text_handler(update, context):
             await message.reply_text("❌ حوّل منشورًا مباشرة من قناة السجلات، وليس رابطًا أو نصًا منسوخًا. /cancel للإلغاء.")
         return
 
-    # Configure the independent Ooredoo SIM 2 output channel.
+    # Configure the shared Ooredoo SIM 1 / SIM 2 output channel.
     if is_admin(user_id) and context.user_data.get("ooredoo_channel_setup"):
         if text.lower() == "/cancel":
             context.user_data.pop("ooredoo_channel_setup", None)
