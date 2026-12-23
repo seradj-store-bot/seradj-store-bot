@@ -1306,10 +1306,20 @@ def toplex_group_rows(offset=0, page_size=8):
         label = members[0]["local_product_name"] or members[0]["name"].split(" ", 1)[0]
         active = sum(1 for m in members if int(m["enabled"] or 0))
         kb.append([InlineKeyboardButton(f"📱 {label[:28]} · {len(members)} عرض · {active} مفعّل", callback_data=f"tplex:group:{key}")])
+    pages = max(1, (len(items) + page_size - 1) // page_size)
+    current_page = min(pages - 1, max(0, offset // page_size))
     nav=[]
-    if offset: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"tplex:groups:{max(0,offset-page_size)}"))
-    if offset+page_size < len(items): nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"tplex:groups:{offset+page_size}"))
+    if current_page: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"tplex:groups:{(current_page-1)*page_size}"))
+    nav.append(InlineKeyboardButton(f"📄 {current_page+1}/{pages}", callback_data="tplex:noop"))
+    if current_page + 1 < pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"tplex:groups:{(current_page+1)*page_size}"))
     if nav: kb.append(nav)
+    if pages > 1:
+        for start in range(0, pages, 5):
+            page_row = []
+            for page_number in range(start, min(start + 5, pages)):
+                label = f"【{page_number+1}】" if page_number == current_page else str(page_number+1)
+                page_row.append(InlineKeyboardButton(label, callback_data=f"tplex:groups:{page_number*page_size}"))
+            kb.append(page_row)
     kb.append([InlineKeyboardButton("🔙 القائمة", callback_data="tplex:home")])
     return InlineKeyboardMarkup(kb), len(items)
 
@@ -1328,10 +1338,20 @@ def toplex_product_keyboard(offset=0, page_size=8):
     for r in rows:
         mark = "🟢" if int(r["enabled"] or 0) else "⚪"
         kb.append([InlineKeyboardButton(f"{mark} {r['name'][:38]} · {r['pricing_type']}", callback_data=f"tplex:item:{r['external_id']}")])
+    pages = max(1, (total + page_size - 1) // page_size)
+    current_page = min(pages - 1, max(0, offset // page_size))
     nav=[]
-    if offset: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"tplex:list:{max(0,offset-page_size)}"))
-    if offset+page_size < total: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"tplex:list:{offset+page_size}"))
+    if current_page: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"tplex:list:{(current_page-1)*page_size}"))
+    nav.append(InlineKeyboardButton(f"📄 {current_page+1}/{pages}", callback_data="tplex:noop"))
+    if current_page + 1 < pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"tplex:list:{(current_page+1)*page_size}"))
     if nav: kb.append(nav)
+    if pages > 1:
+        for start in range(0, pages, 5):
+            page_row = []
+            for page_number in range(start, min(start + 5, pages)):
+                label = f"【{page_number+1}】" if page_number == current_page else str(page_number+1)
+                page_row.append(InlineKeyboardButton(label, callback_data=f"tplex:list:{page_number*page_size}"))
+            kb.append(page_row)
     kb.append([InlineKeyboardButton("🔙 القائمة", callback_data="tplex:home")])
     return InlineKeyboardMarkup(kb), total
 
