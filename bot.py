@@ -3829,9 +3829,22 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
         context_method_id = None
     else:
         if not selected_method:
-            await edit_query_message(query, "لا توجد طريقة شحن مفعلة لهذه الخدمة."); return
-        context_method_id = int(selected_method["id"])
-        offers = [o for o in get_offers(game_id) if o["recharge_method_id"] is not None and int(o["recharge_method_id"]) == context_method_id]
+            # Backward compatibility: older TopLex imports may have offers linked
+            # to supplier products but no recharge_method row. Keep them usable
+            # through the Player ID flow instead of showing a false no-method error.
+            with db() as conn:
+                toplex_offer_ids = {int(row["local_offer_id"]) for row in conn.execute(
+                    "SELECT local_offer_id FROM toplex_products WHERE enabled=1 AND local_game_id=? AND local_offer_id IS NOT NULL",
+                    (game_id,),
+                ).fetchall()}
+            if toplex_offer_ids:
+                context_method_id = None
+                offers = [o for o in get_offers(game_id) if int(o["id"]) in toplex_offer_ids]
+            else:
+                await edit_query_message(query, "لا توجد طريقة شحن مفعلة لهذه الخدمة."); return
+        else:
+            context_method_id = int(selected_method["id"])
+            offers = [o for o in get_offers(game_id) if o["recharge_method_id"] is not None and int(o["recharge_method_id"]) == context_method_id]
     if platform == "android":
         offers = [o for o in offers if int(o["android_active"] or 0)]
     elif platform == "ios":
@@ -5953,13 +5966,23 @@ async def callback_handler(update, context):
                 else:
                     cur = conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)", (local_name,"📱",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
                     gid = cur.lastrowid
+                # TopLex apps fulfill every product through Player ID. The normal
+                # storefront requires an active recharge_method, so create/reuse one.
+                method = conn.execute("SELECT id FROM recharge_methods WHERE game_id=? AND active=1 ORDER BY id LIMIT 1", (gid,)).fetchone()
+                if method:
+                    method_id = int(method["id"])
+                else:
+                    method_cur = conn.execute("INSERT INTO recharge_methods(game_id,title,method_type,prompt,active) VALUES(?,?,?,?,1)", (gid,"Player ID","id","🆔 أرسل Player ID الخاص بالخدمة."))
+                    method_id = method_cur.lastrowid
                 for product in eligible:
                     if product["local_offer_id"]:
+                        # Repair older imported offers that were created without a method.
+                        conn.execute("UPDATE offers SET recharge_method_id=? WHERE id=? AND game_id=? AND recharge_method_id IS NULL", (method_id, product["local_offer_id"], gid))
                         continue
                     retail = float(product["supplier_price"] or 0) * (1 + float(get_setting("toplex_customer_margin","20"))/100)
                     wholesale = float(product["supplier_price"] or 0) * (1 + float(get_setting("toplex_trader_margin","10"))/100)
                     offer_name = str(product["name"] or "Offer")
-                    cur = conn.execute("INSERT INTO offers(game_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,price_usd,price_usd_trader,active,sort_order) VALUES(?,?,?,?,?,?,?,?,1,0)", (gid,offer_name,0,0,0,0,retail,wholesale))
+                    cur = conn.execute("INSERT INTO offers(game_id,recharge_method_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,price_usd,price_usd_trader,active,sort_order) VALUES(?,?,?,?,?,?,?,?,?,1,0)", (gid,method_id,offer_name,0,0,0,0,retail,wholesale))
                     conn.execute("UPDATE toplex_products SET enabled=1,local_game_id=?,local_offer_id=?,mapping_mode='created',local_product_name=?,local_offer_name=?,updated_at=? WHERE external_id=?", (gid,cur.lastrowid,"",offer_name,now_text(),product["external_id"]))
                     created += 1
                 conn.execute("UPDATE games SET name=? WHERE id=?", (local_name,gid))
@@ -5999,9 +6022,11 @@ async def callback_handler(update, context):
             with db() as conn:
                 cur=conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(r["name"],"📱",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
                 gid=cur.lastrowid
+                method_cur=conn.execute("INSERT INTO recharge_methods(game_id,title,method_type,prompt,active) VALUES(?,?,?,?,1)",(gid,"Player ID","id","🆔 أرسل Player ID الخاص بالخدمة."))
+                method_id=method_cur.lastrowid
                 customer=float(r["supplier_price"])*(1+float(get_setting("toplex_customer_margin","20"))/100)
                 trader=float(r["supplier_price"])*(1+float(get_setting("toplex_trader_margin","10"))/100)
-                cur=conn.execute("INSERT INTO offers(game_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,price_usd,price_usd_trader,active,sort_order) VALUES(?,?,?,?,?,?,?,?,1,0)",(gid,r["name"],0,0,0,0,customer,trader))
+                cur=conn.execute("INSERT INTO offers(game_id,recharge_method_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,price_usd,price_usd_trader,active,sort_order) VALUES(?,?,?,?,?,?,?,?,?,1,0)",(gid,method_id,r["name"],0,0,0,0,customer,trader))
                 oid=cur.lastrowid
                 conn.execute("UPDATE toplex_products SET enabled=1,local_game_id=?,local_offer_id=?,mapping_mode='created',updated_at=? WHERE external_id=?",(gid,oid,now_text(),ext_id))
             await query.answer("تم إنشاء التطبيق والعرض.",show_alert=True)
