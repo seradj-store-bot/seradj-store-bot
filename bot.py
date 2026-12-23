@@ -2626,20 +2626,23 @@ def init_db():
         """)
         # Separate phone apps from voice/social-audio apps without changing their game IDs or offers.
         conn.execute("UPDATE games SET app_group='phone' WHERE COALESCE(app_group,'')='' OR app_group NOT IN ('phone','audio')")
-        conn.execute("""UPDATE games SET app_group='audio'
-            WHERE lower(trim(name)) LIKE '%potalive%'
-               OR lower(trim(name)) LIKE '%bigo%'
-               OR lower(trim(name)) LIKE '%yalla ludo%'
-               OR lower(trim(name)) LIKE '%yalla%'
-               OR lower(trim(name)) LIKE '%yoho%'
-               OR lower(trim(name)) LIKE '%weplay%'
-               OR lower(trim(name)) LIKE '%soulchill%'
-               OR lower(trim(name)) LIKE '%litmatch%'
-               OR lower(trim(name)) LIKE '%tango%'
-               OR lower(trim(name)) LIKE '%hago%'
-               OR lower(trim(name)) LIKE '%clubhouse%'
-               OR lower(trim(name)) LIKE '%azar%'
-        """)
+        audio_seed = conn.execute("SELECT value FROM settings WHERE key='app_group_audio_seeded'").fetchone()
+        if not audio_seed:
+            conn.execute("""UPDATE games SET app_group='audio'
+                WHERE lower(trim(name)) LIKE '%potalive%'
+                   OR lower(trim(name)) LIKE '%bigo%'
+                   OR lower(trim(name)) LIKE '%yalla ludo%'
+                   OR lower(trim(name)) LIKE '%yalla%'
+                   OR lower(trim(name)) LIKE '%yoho%'
+                   OR lower(trim(name)) LIKE '%weplay%'
+                   OR lower(trim(name)) LIKE '%soulchill%'
+                   OR lower(trim(name)) LIKE '%litmatch%'
+                   OR lower(trim(name)) LIKE '%tango%'
+                   OR lower(trim(name)) LIKE '%hago%'
+                   OR lower(trim(name)) LIKE '%clubhouse%'
+                   OR lower(trim(name)) LIKE '%azar%'
+            """)
+            conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('app_group_audio_seeded','1')")
 
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('facebook_url', '')")
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('telegram_url', '')")
@@ -5400,6 +5403,10 @@ async def admin_choose_offer_game(query, page=0):
 async def admin_games(query, page=0):
     """Paginated game/app administration list."""
     page=max(0, int(page or 0)); per_page=8
+    try:
+        query._admin_games_page = page
+    except Exception:
+        pass
     with db() as conn:
         total=int(conn.execute("SELECT COUNT(*) FROM games").fetchone()[0])
         games = conn.execute("SELECT * FROM games ORDER BY CASE WHEN lower(COALESCE(category,''))='app' THEN 0 ELSE 1 END, name COLLATE NOCASE LIMIT ? OFFSET ?", (per_page,page*per_page)).fetchall()
@@ -5408,18 +5415,28 @@ async def admin_games(query, page=0):
     buttons=[]
     for game in games:
         state="🟢" if game["active"] else "🔴"
-        buttons.append([InlineKeyboardButton(f"{state} [ID: {game['id']}] {game_button_label(game)}", callback_data=f"game_manage:{game['id']}", **premium_button_kwargs(game['id']))])
+        buttons.append([InlineKeyboardButton(f"{state} [ID: {game['id']}] {game_button_label(game)}", callback_data=f"game_manage:{game['id']}:{page}", **premium_button_kwargs(game['id']))])
     nav=[]
     if page>0: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"adm_games_page:{page-1}"))
-    nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data="adm_games_page:noop"))
+    nav.append(InlineKeyboardButton(f"📄 {page+1}/{pages}", callback_data="adm_games_page:noop"))
     if page+1<pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"adm_games_page:{page+1}"))
     buttons.append(nav)
+
+    # Direct page selection: numbered buttons allow jumping to any page.
+    if pages > 1:
+        for start in range(0, pages, 5):
+            page_row = []
+            for page_number in range(start, min(start + 5, pages)):
+                label = f"【{page_number+1}】" if page_number == page else str(page_number+1)
+                page_row.append(InlineKeyboardButton(label, callback_data=f"adm_games_page:{page_number}"))
+            buttons.append(page_row)
+
     buttons.append([InlineKeyboardButton("🔄 تحديث", callback_data=f"adm_games_page:{page}")])
     buttons.append([InlineKeyboardButton("🔙 لوحة الإدارة", callback_data="adm_home")])
     await edit_query_message(query, "🎮 <b>إدارة الألعاب والتطبيقات</b>\n\nاضغط على اسم أي لعبة أو تطبيق لفتح خيارات التحكم.\n🟢 مفعّل | 🔴 متوقف", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
 
 
-async def admin_game_manage(query, game_id):
+async def admin_game_manage(query, game_id, page=0):
     with db() as conn:
         game = conn.execute("SELECT * FROM games WHERE id=?", (game_id,)).fetchone()
     if not game:
@@ -5429,15 +5446,20 @@ async def admin_game_manage(query, game_id):
     method = game["recharge_method"] if "recharge_method" in game.keys() else "id"
     method_label = {"id": "ID اللاعب", "login": "إيميل وكلمة سر", "none": "بدون معلومات شحن"}.get(method, "ID اللاعب")
     platform = game["platform_mode"] if "platform_mode" in game.keys() else "none"
+    page = max(0, int(page or 0))
+    app_group = game["app_group"] if "app_group" in game.keys() else "phone"
     buttons = [
-        [InlineKeyboardButton(("⏸️ إيقاف" if game["active"] else "🟢 تفعيل"), callback_data=f"game_toggle:{game_id}")],
-        [InlineKeyboardButton("✏️ تغيير الاسم", callback_data=f"game_rename:{game_id}")],
+        [InlineKeyboardButton(("⏸️ إيقاف" if game["active"] else "🟢 تفعيل"), callback_data=f"game_toggle:{game_id}:{page}")],
+        [InlineKeyboardButton("✏️ تغيير الاسم", callback_data=f"game_rename:{game_id}:{page}")],
         [InlineKeyboardButton(f"📱 الأجهزة: {platform} (تغيير)", callback_data=f"game_platform:{game_id}")],
         [InlineKeyboardButton(f"🔀 طرق الشحن والأسعار ({method_label})", callback_data=f"game_methods:{game_id}")],
         [InlineKeyboardButton("📝 تعديل الوصف", callback_data=f"game_desc:{game_id}"), InlineKeyboardButton("✏️ رسالة طلب المعلومات", callback_data=f"game_prompt:{game_id}")],
-        [InlineKeyboardButton("🗑️ حذف التطبيق/اللعبة", callback_data=f"game_delete:{game_id}")],
-        [InlineKeyboardButton("🔙 قائمة الألعاب والتطبيقات", callback_data="adm_games")],
+        [InlineKeyboardButton("🗑️ حذف التطبيق/اللعبة", callback_data=f"game_delete:{game_id}:{page}")],
     ]
+    if (game["category"] or "game") == "app":
+        group_label = "🎙️ التطبيقات الصوتية" if app_group == "audio" else "📱 تطبيقات الهاتف"
+        buttons.append([InlineKeyboardButton(f"📂 التصنيف الحالي: {group_label} (تغيير)", callback_data=f"app_group_edit:{game_id}:{page}")])
+    buttons.append([InlineKeyboardButton("🔙 قائمة الألعاب والتطبيقات", callback_data=f"adm_games_page:{page}")])
     await edit_query_message(query, f"⚙️ <b>إدارة {game_button_label(game)}</b>\n🆔 GAME_ID: <code>{game_id}</code>\nالحالة: {state}", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
 
 
@@ -7674,6 +7696,10 @@ async def callback_handler(update, context):
         "adm_",
         "game_manage:",
         "game_toggle:",
+        "game_rename:",
+        "admin_add_type:",
+        "app_group_edit:",
+        "app_group_set:",
         "game_delete:",
         "game_desc:",
         "game_prompt:",
@@ -8706,12 +8732,49 @@ async def callback_handler(update, context):
         context.user_data["pending_recharge_method_id"] = int(method_id)
         await edit_query_message(query, "➕ أرسل بيانات العرض والأسعار لهذه الطريقة فقط:\nاسم العرض | سعر الزبون BaridiMob/CCP | سعر التاجر BaridiMob/CCP\n\nمثال: 100 Coins | 250 | 220\nسيُحسب سعر Flexy تلقائيًا بإضافة 18%. أرسل /cancel للإلغاء.")
 
+    # اختيار نوع العنصر عند الإضافة
+    elif data.startswith("admin_add_type:"):
+        add_type = data.split(":", 1)[1]
+        if add_type not in ("game", "phone", "audio"):
+            await query.answer("اختيار غير صالح.", show_alert=True); return
+        context.user_data["admin_step"] = "add_game"
+        context.user_data["pending_add_category"] = "game" if add_type == "game" else "app"
+        context.user_data["pending_add_app_group"] = "audio" if add_type == "audio" else "phone"
+        context.user_data["pending_add_return_page"] = int(context.user_data.get("admin_games_page", 0) or 0)
+        example = "Free Fire | 🔥" if add_type == "game" else ("Netflix | 🎬" if add_type == "phone" else "Potalive | 🎙️")
+        label = {"game":"لعبة", "phone":"تطبيق هاتف", "audio":"تطبيق صوتي"}[add_type]
+        await edit_query_message(query, f"➕ إضافة {label}\n\nابعث الاسم | الإيموجي\nمثال: {example}\n\n/cancel للإلغاء.")
+        await query.answer()
+
+    elif data.startswith("app_group_edit:"):
+        _, game_id, page = data.split(":", 2)
+        game_id, page = int(game_id), int(page)
+        await edit_query_message(query, "📂 وين تحب تحط هذا التطبيق؟", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📱 تطبيقات الهاتف", callback_data=f"app_group_set:{game_id}:phone:{page}")],
+            [InlineKeyboardButton("🎙️ التطبيقات الصوتية", callback_data=f"app_group_set:{game_id}:audio:{page}")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data=f"game_manage:{game_id}:{page}")],
+        ]))
+        await query.answer()
+
+    elif data.startswith("app_group_set:"):
+        _, game_id, group, page = data.split(":", 3)
+        game_id, page = int(game_id), int(page)
+        if group not in ("phone", "audio"):
+            await query.answer("تصنيف غير صالح.", show_alert=True); return
+        with db() as conn:
+            conn.execute("UPDATE games SET app_group=? WHERE id=? AND category='app'", (group, game_id))
+        await query.answer("✅ تم تغيير تصنيف التطبيق")
+        await admin_game_manage(query, game_id, page)
+
     # إدارة الألعاب
     elif data == "adm_games":
+        context.user_data["admin_games_page"] = 0
         await admin_games(query, 0)
     elif data.startswith("adm_games_page:"):
         raw=data.split(":",1)[1]
-        if raw != "noop": await admin_games(query, int(raw))
+        if raw != "noop":
+            context.user_data["admin_games_page"] = int(raw)
+            await admin_games(query, int(raw))
 
     # إدارة العروض
     elif data == "adm_offers":
@@ -8840,7 +8903,7 @@ async def callback_handler(update, context):
     # تغيير اسم اللعبة أو التطبيق
     elif data.startswith("game_rename:"):
         try:
-            game_id = int(data.split(":", 1)[1])
+            parts = data.split(":"); game_id = int(parts[1]); context.user_data["admin_games_page"] = int(parts[2]) if len(parts)>2 else int(context.user_data.get("admin_games_page", 0) or 0)
         except (ValueError, IndexError):
             await query.message.reply_text("❌ معرّف اللعبة غير صالح.")
             return
@@ -8940,16 +9003,18 @@ async def callback_handler(update, context):
     # فتح لوحة التحكم الخاصة بلعبة أو تطبيق
     elif data.startswith("game_manage:"):
         try:
-            game_id = int(data.split(":", 1)[1])
+            parts = data.split(":")
+            game_id = int(parts[1]); page = int(parts[2]) if len(parts) > 2 else int(context.user_data.get("admin_games_page", 0) or 0)
         except (ValueError, IndexError):
             await query.answer("معرّف غير صالح.", show_alert=True)
             return
-        await admin_game_manage(query, game_id)
+        context.user_data["admin_games_page"] = page
+        await admin_game_manage(query, game_id, page)
 
     # تفعيل أو إيقاف لعبة
     elif data.startswith("game_toggle:"):
         try:
-            game_id = int(data.split(":", 1)[1])
+            parts = data.split(":"); game_id = int(parts[1]); page = int(parts[2]) if len(parts)>2 else int(context.user_data.get("admin_games_page", 0) or 0)
         except (ValueError, IndexError):
             await query.message.reply_text(
                 "❌ معرّف اللعبة غير صالح."
@@ -8966,12 +9031,12 @@ async def callback_handler(update, context):
                 (game_id,),
             )
 
-        await admin_game_manage(query, game_id)
+        await admin_game_manage(query, game_id, page)
 
     # حذف لعبة وعروضها
     elif data.startswith("game_delete:"):
         try:
-            game_id = int(data.split(":", 1)[1])
+            parts = data.split(":"); game_id = int(parts[1]); page = int(parts[2]) if len(parts)>2 else int(context.user_data.get("admin_games_page", 0) or 0)
         except (ValueError, IndexError):
             await query.message.reply_text(
                 "❌ معرّف اللعبة غير صالح."
@@ -8988,7 +9053,7 @@ async def callback_handler(update, context):
                 (game_id,),
             )
 
-        await admin_games(query)
+        await admin_games(query, page)
 
     # فتح عروض لعبة
     elif data.startswith("offers_game_page:"):
@@ -11990,21 +12055,22 @@ async def text_handler(update, context):
 
                 conn.execute(
                     """
-                    INSERT INTO games (name, emoji, active, category)
-                    VALUES (?, ?, 1, ?)
+                    INSERT INTO games (name, emoji, active, category, app_group)
+                    VALUES (?, ?, 1, ?, ?)
                     """,
-                    (game_name, emoji, category),
+                    (game_name, emoji, category, context.user_data.get("pending_add_app_group", "phone")),
                 )
 
             context.user_data.pop("admin_step", None)
             context.user_data.pop("pending_add_category", None)
+            context.user_data.pop("pending_add_app_group", None)
+            return_page = int(context.user_data.pop("pending_add_return_page", context.user_data.get("admin_games_page", 0)) or 0)
 
             await message.reply_text(
                 f"✅ تمت إضافة {'التطبيق' if category == 'app' else 'اللعبة'}: {emoji} {game_name}",
-                reply_markup=ReplyKeyboardMarkup(
-                    ADMIN_PANEL_MENU,
-                    resize_keyboard=True,
-                ),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🔙 الرجوع لنفس صفحة إدارة الألعاب", callback_data=f"adm_games_page:{return_page}")
+                ]]),
             )
             return
         
@@ -13001,14 +13067,14 @@ async def text_handler(update, context):
             return
 
         if text == "➕ إضافة لعبة":
-            context.user_data["admin_step"] = "add_game"
-            forced_category = "game"
-            context.user_data["pending_add_category"] = forced_category
-            example = "Free Fire | 🔥 | game"
+            context.user_data["admin_step"] = None
             await message.reply_text(
-                f"➕ ابعث الاسم | الإيموجي\nمثال: {example}\n\n"
-                "تقدر كذلك تبعث الاسم | الإيموجي | النوع (game أو app). لإضافة تطبيق اكتب app في خانة النوع.\n"
-                "ابعث /cancel للإلغاء."
+                "➕ واش حاب تضيف؟",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🎮 لعبة", callback_data="admin_add_type:game")],
+                    [InlineKeyboardButton("📱 تطبيق هاتف", callback_data="admin_add_type:phone")],
+                    [InlineKeyboardButton("🎙️ تطبيق صوتي", callback_data="admin_add_type:audio")],
+                ])
             )
             return
 
