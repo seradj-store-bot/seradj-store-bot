@@ -1077,6 +1077,40 @@ async def toplex_get_quote(external_id, quantity):
     }
 
 
+async def toplex_public_quantity_tiers(product):
+    """Build ready-to-buy quantity tiers and price each one with supplier quotes.
+
+    The first customer-facing tier is 114% of the supplier minimum, rounded
+    upward to the next thousand; larger tiers are multiples of that quantity.
+    Every displayed price is still fetched from /pub/quote (never estimated).
+    """
+    minimum = max(1, int(float(product["min_quantity"] or 1)))
+    maximum = int(float(product["max_quantity"] or 0))
+    first = ((minimum * 114 + 99999) // 100000) * 1000
+    if first < minimum:
+        first = minimum
+    if maximum > 0 and first > maximum:
+        first = minimum
+    multipliers = (1, 2, 3, 4, 5, 10)
+    tiers = []
+    seen = set()
+    for multiplier in multipliers:
+        quantity = first * multiplier
+        if maximum > 0 and quantity > maximum:
+            continue
+        if quantity in seen:
+            continue
+        seen.add(quantity)
+        try:
+            quote_result = await toplex_get_quote(product["external_id"], quantity)
+        except Exception:
+            continue
+        if int(quote_result.get("quantity") or 0) != quantity:
+            continue
+        tiers.append(quote_result)
+    return tiers
+
+
 def toplex_order_reference(local_order_id):
     return f"SERADJ-{int(local_order_id)}"
 
@@ -3863,12 +3897,33 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
     buttons = []
 
     for offer in offers:
-        da_price = wallet_offer_price(offer, user_id, "DA")
-        usd_price = wallet_offer_price(offer, user_id, "USD")
-        buttons.append([InlineKeyboardButton(
-            f"{offer['name']} | 💰 {da_price} DA / 💵 {usd_price:.2f} USD",
-            callback_data=f"offer:{game_id}:{offer['id']}:{platform or 'none'}:wallet_da",
-        )])
+        with db() as conn:
+            supplier_product = conn.execute(
+                "SELECT * FROM toplex_products WHERE local_offer_id=? AND enabled=1 LIMIT 1",
+                (int(offer["id"]),),
+            ).fetchone()
+        if supplier_product and supplier_product["pricing_type"] == "quote":
+            tiers = await toplex_public_quantity_tiers(supplier_product)
+            margin = float(get_setting("toplex_trader_margin", "10") if is_trader(user_id) else get_setting("toplex_customer_margin", "20"))
+            for tier in tiers:
+                total_usd = float(tier["total_price"]) * (1 + margin / 100)
+                total_da = int((Decimal(str(total_usd)) * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                buttons.append([InlineKeyboardButton(
+                    f"{offer['name']} — {int(tier['quantity']):,} {supplier_product['unit_name'] or 'وحدة'} | {total_usd:.2f}$ / {total_da:,} DA",
+                    callback_data=f"tplexqty:{game_id}:{offer['id']}:{int(tier['quantity'])}:{platform or 'none'}",
+                )])
+            if not tiers:
+                buttons.append([InlineKeyboardButton(
+                    f"{offer['name']} — تعذر جلب الأسعار حالياً",
+                    callback_data=f"offer:{game_id}:{offer['id']}:{platform or 'none'}:wallet_da",
+                )])
+        else:
+            da_price = wallet_offer_price(offer, user_id, "DA")
+            usd_price = wallet_offer_price(offer, user_id, "USD")
+            buttons.append([InlineKeyboardButton(
+                f"{offer['name']} | 💰 {da_price} DA / 💵 {usd_price:.2f} USD",
+                callback_data=f"offer:{game_id}:{offer['id']}:{platform or 'none'}:wallet_da",
+            )])
 
     # TikTok: let the customer request a custom coin quantity in addition to preset offers.
     if (game["name"] or "").strip().lower() == "tiktok":
@@ -3929,6 +3984,15 @@ async def open_offer(query, game_id, offer_id, platform=None, context=None, pric
     buttons = []
     da_price = wallet_offer_price(offer, user_id, "DA")
     usd_price = wallet_offer_price(offer, user_id, "USD")
+    selected_quote = context.user_data.get("toplex_quote_for_order") if context is not None else None
+    if selected_quote:
+        with db() as conn:
+            selected_supplier = conn.execute("SELECT external_id FROM toplex_products WHERE local_offer_id=? AND enabled=1 LIMIT 1", (offer_id,)).fetchone()
+        if selected_supplier and selected_quote.get("external_id") == selected_supplier["external_id"]:
+            margin = float(get_setting("toplex_trader_margin", "10") if is_trader(user_id) else get_setting("toplex_customer_margin", "20"))
+            selected_usd = float(selected_quote.get("total_price") or 0) * (1 + margin / 100)
+            usd_price = round(selected_usd + 1e-9, 2)
+            da_price = int((Decimal(str(selected_usd)) * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     if "qr_card_id" in offer.keys() and offer["qr_card_id"] is not None:
         buttons = [
             [InlineKeyboardButton(f"💰 الدفع من محفظة الدينار — {da_price} DA", callback_data=f"pay:{game_id}:{offer_id}:balance")],
@@ -3968,8 +4032,9 @@ async def open_offer(query, game_id, offer_id, platform=None, context=None, pric
         "🛍️ تفاصيل العرض\n\n"
         f"🎮 اللعبة: {game['name']}\n"
         f"📦 العرض: {offer['name']}\n"
-        f"📱 الجهاز: {'Android' if platform == 'android' else 'iPhone (iOS)' if platform == 'ios' else 'غير مطلوب'}\n\n"
-        f"💰 السعر: {wallet_price} DA / {usd_price:.2f} USD\n"
+        + (f"🔢 الكمية المختارة: {int((context.user_data.get('toplex_quote_for_order') or {}).get('quantity', 0)):,}\n" if context is not None and context.user_data.get("toplex_quote_for_order") else "")
+        + f"📱 الجهاز: {'Android' if platform == 'android' else 'iPhone (iOS)' if platform == 'ios' else 'غير مطلوب'}\n\n"
+        + (f"💰 السعر النهائي: {da_price:,} DA / {usd_price:.2f} USD\n" if context is not None and context.user_data.get("toplex_quote_for_order") else f"💰 السعر: {wallet_price} DA / {usd_price:.2f} USD\n")
         + "💳 اختر المحفظة المناسبة عند الدفع.",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
@@ -4178,7 +4243,7 @@ async def select_payment(
         supplier_product = conn.execute("SELECT * FROM toplex_products WHERE local_offer_id=? AND enabled=1 LIMIT 1", (offer_id,)).fetchone()
     quote_data = context.user_data.get("toplex_quote_for_order") or {}
     if supplier_product and supplier_product["pricing_type"] == "quote":
-        if quote_data.get("external_id") != supplier_product["external_id"] or quote_data.get("method") != method:
+        if quote_data.get("external_id") != supplier_product["external_id"]:
             context.user_data["awaiting_toplex_quantity"] = {
                 "external_id": supplier_product["external_id"], "min": int(supplier_product["min_quantity"] or 1),
                 "max": int(supplier_product["max_quantity"] or 0), "unit": supplier_product["unit_name"] or "وحدة",
@@ -9577,6 +9642,40 @@ async def callback_handler(update, context):
             "⚠️ أرسل بيانات الحساب المراد شحنه فقط.\n"
             "للإلغاء أرسل /cancel"
         )
+
+    # اختيار باقة كمية جاهزة من TopLexCard بعد عرض سعرها
+    elif data.startswith("tplexqty:"):
+        parts = data.split(":")
+        if len(parts) != 5:
+            return
+        try:
+            game_id, offer_id, quantity = int(parts[1]), int(parts[2]), int(parts[3])
+        except ValueError:
+            return
+        platform = parts[4] if parts[4] != "none" else None
+        with db() as conn:
+            supplier_product = conn.execute(
+                "SELECT * FROM toplex_products WHERE local_offer_id=? AND enabled=1 LIMIT 1",
+                (offer_id,),
+            ).fetchone()
+        if not supplier_product or supplier_product["pricing_type"] != "quote":
+            await query.answer("العرض لم يعد متاحاً.", show_alert=True)
+            return
+        try:
+            quote_result = await toplex_get_quote(supplier_product["external_id"], quantity)
+        except Exception as exc:
+            await query.answer("تعذر تحديث السعر من المورد. حاول مجدداً.", show_alert=True)
+            return
+        if int(quote_result["quantity"]) != quantity:
+            await query.answer("تغيرت الكمية المعتمدة لدى المورد. أعد اختيار الباقة.", show_alert=True)
+            return
+        context.user_data["toplex_quote_for_order"] = {
+            "external_id": supplier_product["external_id"], "method": "",
+            "quantity": quantity, "total_price": quote_result["total_price"],
+            "currency": quote_result["currency"],
+        }
+        context.user_data["selected_platform"] = platform or ""
+        await open_offer(query, game_id, offer_id, platform, context, "choose")
 
     # فتح عرض للزبون
     elif data.startswith("offer:"):
