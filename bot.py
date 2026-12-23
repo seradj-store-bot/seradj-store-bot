@@ -3564,6 +3564,7 @@ async def show_apps_menu(message, user_id, query=None):
     markup = InlineKeyboardMarkup([
         [InlineKeyboardButton("📱 تطبيقات الهاتف", callback_data="app_group:phone:0")],
         [InlineKeyboardButton("🎙️ التطبيقات الصوتية", callback_data="app_group:audio:0")],
+        [InlineKeyboardButton("🔎 البحث عن تطبيق", callback_data="store_search_start:app:all")],
         [InlineKeyboardButton("🔙 رجوع", callback_data="home:main")],
     ])
     if query is not None:
@@ -3593,6 +3594,7 @@ async def show_app_group(message, user_id, group, page=0, query=None):
     nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data="app_group:noop:0"))
     if page+1<pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"app_group:{group}:{page+1}"))
     if nav: buttons.append(nav)
+    buttons.append([InlineKeyboardButton("🔎 البحث عن تطبيق", callback_data=f"store_search_start:app:{group}")])
     buttons.append([InlineKeyboardButton("🔙 أنواع التطبيقات", callback_data="apps_menu")])
     title="📱 تطبيقات الهاتف" if group=="phone" else "🎙️ التطبيقات الصوتية"
     lines=[title, "", *[f"{g['emoji'] or '📱'} {g['name']}" for g in rows]]
@@ -3639,6 +3641,7 @@ async def show_store(message, user_id, category=None, context=None, query=None):
         # and remove the default emoji from the button text to avoid showing both.
         button_text = g["name"] if custom_id else f"{g['emoji']} {g['name']}"
         buttons.append([InlineKeyboardButton(button_text, callback_data=f"game:{g['id']}", **premium_button_kwargs(g['id']))])
+    buttons.append([InlineKeyboardButton("🔎 البحث عن لعبة" if category == "game" else "🔎 البحث عن تطبيق", callback_data=f"store_search_start:{category}:all")])
     # Always expose both category switches so customers can move between
     # Games and Apps without returning to the main menu or opening a new message.
     switch_row = [
@@ -3667,6 +3670,37 @@ async def show_store(message, user_id, category=None, context=None, query=None):
                 raise
     else:
         await message.reply_text("\n".join(lines), reply_markup=markup)
+
+
+async def show_store_search_results(message, user_id, category, term, group="all", query=None):
+    term = (term or "").strip()[:80]
+    if not term:
+        text = "اكتب اسم التطبيق أو اللعبة للبحث."
+        if query: await edit_query_message(query, text)
+        else: await message.reply_text(text)
+        return
+    params = [f"%{term}%"]
+    if category == "app":
+        where = "active=1 AND (lower(trim(COALESCE(category,'')))='app' OR lower(trim(name)) IN ('tiktok','tik tok','snapchat+','snapchat plus','netflix','azar','app store','apple store','telegram premium','telegram','spotify','youtube premium','youtube','instagram','facebook','discord','capcut','chatgpt','canva','shahid','osn+','crunchyroll','imo','tinder','truecaller','google play','google play gift card')) AND name LIKE ?"
+        if group in ("phone", "audio"):
+            where += " AND COALESCE(app_group,'phone')=?"
+            params.append(group)
+    else:
+        where = "active=1 AND COALESCE(NULLIF(trim(category),''),'game')='game' AND name LIKE ?"
+    with db() as conn:
+        rows = conn.execute(f"SELECT * FROM games WHERE {where} ORDER BY name LIMIT 30", params).fetchall()
+    if rows:
+        buttons = [[InlineKeyboardButton(game_button_label(g), callback_data=f"game:{g['id']}", **premium_button_kwargs(g['id']))] for g in rows]
+        back = "apps_menu" if category == "app" else "back_games"
+        buttons.append([InlineKeyboardButton("🔎 بحث جديد", callback_data=f"store_search_start:{category}:{group}")])
+        buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data=back)])
+        text = f"🔎 نتائج البحث عن: {term}\n\n" + "\n".join(f"{g['emoji'] or '🎮'} {g['name']}" for g in rows)
+    else:
+        buttons = [[InlineKeyboardButton("🔎 بحث جديد", callback_data=f"store_search_start:{category}:{group}")], [InlineKeyboardButton("🔙 رجوع", callback_data="apps_menu" if category == "app" else "back_games")]]
+        text = f"😕 لم يتم العثور على {'تطبيق' if category == 'app' else 'لعبة'} باسم: {term}"
+    markup = InlineKeyboardMarkup(buttons)
+    if query: await edit_query_message(query, text, reply_markup=markup)
+    else: await message.reply_text(text, reply_markup=markup)
 
 
 # ====== حساب الزبون ======
@@ -7430,6 +7464,14 @@ async def callback_handler(update, context):
         await show_apps_menu(query.message, user_id, query=query)
         await query.answer()
         return
+    if data.startswith("store_search_start:"):
+        parts = data.split(":", 2)
+        if len(parts) == 3 and parts[1] in ("app", "game"):
+            context.user_data["awaiting_store_search"] = {"category": parts[1], "group": parts[2]}
+            label = "التطبيق" if parts[1] == "app" else "اللعبة"
+            await query.message.reply_text(f"🔎 أرسل اسم {label} الذي تريد البحث عنه.\n/cancel للإلغاء.")
+            await query.answer()
+            return
     if data.startswith("app_group:"):
         parts=data.split(":")
         if len(parts)==3 and parts[1] in ("phone","audio"):
@@ -10529,6 +10571,19 @@ async def flexy_command(update, context):
 async def text_handler(update, context):
     message = update.effective_message
     chat = update.effective_chat
+    search_request = context.user_data.get("awaiting_store_search")
+    if search_request and message and update.effective_user:
+        search_text = (message.text or "").strip()
+        if search_text.lower() == "/cancel":
+            context.user_data.pop("awaiting_store_search", None)
+            await message.reply_text("تم إلغاء البحث.")
+            return
+        if not search_text:
+            await message.reply_text("أرسل اسم التطبيق أو اللعبة للبحث، أو /cancel للإلغاء.")
+            return
+        context.user_data.pop("awaiting_store_search", None)
+        await show_store_search_results(message, update.effective_user.id, search_request["category"], search_text, search_request.get("group", "all"))
+        return
     if update.effective_user and message and context.user_data.get("awaiting_order_otp"):
         otp_order_id = int(context.user_data.get("awaiting_order_otp"))
         otp_value = (message.text or "").strip()
