@@ -2559,6 +2559,7 @@ def init_db():
                 "recharge_method": "TEXT DEFAULT 'id'",
                 "platform_mode": "TEXT DEFAULT 'none'",
                 "category": "TEXT DEFAULT 'game'",
+                "app_group": "TEXT DEFAULT 'phone'",
             },
             "offers": {
                 "recharge_method_id": "INTEGER",
@@ -2623,6 +2624,23 @@ def init_db():
             )
             AND (category IS NULL OR trim(category)='' OR category='game')
         """)
+        # Separate phone apps from voice/social-audio apps without changing their game IDs or offers.
+        conn.execute("UPDATE games SET app_group='phone' WHERE COALESCE(app_group,'')='' OR app_group NOT IN ('phone','audio')")
+        conn.execute("""UPDATE games SET app_group='audio'
+            WHERE lower(trim(name)) LIKE '%potalive%'
+               OR lower(trim(name)) LIKE '%bigo%'
+               OR lower(trim(name)) LIKE '%yalla ludo%'
+               OR lower(trim(name)) LIKE '%yalla%'
+               OR lower(trim(name)) LIKE '%yoho%'
+               OR lower(trim(name)) LIKE '%weplay%'
+               OR lower(trim(name)) LIKE '%soulchill%'
+               OR lower(trim(name)) LIKE '%litmatch%'
+               OR lower(trim(name)) LIKE '%tango%'
+               OR lower(trim(name)) LIKE '%hago%'
+               OR lower(trim(name)) LIKE '%clubhouse%'
+               OR lower(trim(name)) LIKE '%azar%'
+        """)
+
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('facebook_url', '')")
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('telegram_url', '')")
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", ("privacy_policy", TERMS_PRIVACY_TEXT))
@@ -3540,6 +3558,47 @@ def game_button_label(game):
 
 
 # ====== عرض المتجر ======
+
+async def show_apps_menu(message, user_id, query=None):
+    text = "📱 اختر نوع التطبيقات:" 
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📱 تطبيقات الهاتف", callback_data="app_group:phone:0")],
+        [InlineKeyboardButton("🎙️ التطبيقات الصوتية", callback_data="app_group:audio:0")],
+        [InlineKeyboardButton("🔙 رجوع", callback_data="home:main")],
+    ])
+    if query is not None:
+        await edit_query_message(query, text, reply_markup=markup)
+    else:
+        await message.reply_text(text, reply_markup=markup)
+
+async def show_app_group(message, user_id, group, page=0, query=None):
+    if group not in ("phone", "audio"):
+        if query: await query.answer("القسم غير معروف.", show_alert=True)
+        return
+    per_page = 8
+    with db() as conn:
+        total = int(conn.execute("SELECT COUNT(*) FROM games WHERE active=1 AND category='app' AND COALESCE(app_group,'phone')=?", (group,)).fetchone()[0])
+        rows = conn.execute("SELECT * FROM games WHERE active=1 AND category='app' AND COALESCE(app_group,'phone')=? ORDER BY id LIMIT ? OFFSET ?", (group, per_page, page*per_page)).fetchall()
+    if not rows:
+        text = "😕 لا توجد تطبيقات في هذا القسم حالياً."
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 أنواع التطبيقات", callback_data="apps_menu")]])
+        if query: await edit_query_message(query, text, reply_markup=markup)
+        else: await message.reply_text(text, reply_markup=markup)
+        return
+    pages=max(1,(total+per_page-1)//per_page)
+    page=min(max(0,page),pages-1)
+    buttons=[[InlineKeyboardButton(game_button_label(g), callback_data=f"game:{g['id']}", **premium_button_kwargs(g['id']))] for g in rows]
+    nav=[]
+    if page>0: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"app_group:{group}:{page-1}"))
+    nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data="app_group:noop:0"))
+    if page+1<pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"app_group:{group}:{page+1}"))
+    if nav: buttons.append(nav)
+    buttons.append([InlineKeyboardButton("🔙 أنواع التطبيقات", callback_data="apps_menu")])
+    title="📱 تطبيقات الهاتف" if group=="phone" else "🎙️ التطبيقات الصوتية"
+    lines=[title, "", *[f"{g['emoji'] or '📱'} {g['name']}" for g in rows]]
+    markup=InlineKeyboardMarkup(buttons)
+    if query: await edit_query_message(query, "\n".join(lines), reply_markup=markup)
+    else: await message.reply_text("\n".join(lines), reply_markup=markup)
 
 async def show_store(message, user_id, category=None, context=None, query=None):
     if category not in ("game", "app"):
@@ -6468,7 +6527,7 @@ async def callback_handler(update, context):
         if action == "store":
             await edit_query_message(query, tr(user_id, "store_choose"), reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton(tr(user_id, "games"), callback_data="store_category:game")],
-                [InlineKeyboardButton(tr(user_id, "apps"), callback_data="store_category:app")],
+                [InlineKeyboardButton(tr(user_id, "apps"), callback_data="apps_menu")],
                 [InlineKeyboardButton(tr(user_id, "back"), callback_data="home:main")],
             ]))
             return
@@ -7367,6 +7426,18 @@ async def callback_handler(update, context):
         if row and "is_banned" in row.keys() and int(row["is_banned"] or 0):
             await query.answer("🚫 حسابك محظور.", show_alert=True)
             return
+    if data == "apps_menu" or data == "store_category:app":
+        await show_apps_menu(query.message, user_id, query=query)
+        await query.answer()
+        return
+    if data.startswith("app_group:"):
+        parts=data.split(":")
+        if len(parts)==3 and parts[1] in ("phone","audio"):
+            try: page=int(parts[2])
+            except ValueError: page=0
+            await show_app_group(query.message,user_id,parts[1],page,query=query)
+            await query.answer()
+        return
     if data.startswith("store_category:"):
         category = data.split(":", 1)[1]
         if category not in ("game", "app"):
@@ -9993,7 +10064,10 @@ async def callback_handler(update, context):
         )
 
     # التنقل داخل المتجر: الرجوع إلى قائمة الألعاب/التطبيقات أو المستوى السابق.
-    elif data in ("back_games", "back_apps") or data.startswith("store_list_page:"):
+    elif data == "back_apps":
+        await show_apps_menu(query.message, user_id, query=query)
+        return
+    elif data == "back_games" or data.startswith("store_list_page:"):
         if data.startswith("store_list_page:"):
             _, category, raw_page = data.split(":", 2)
             if category == "noop": return
@@ -10045,7 +10119,7 @@ async def callback_handler(update, context):
             query, tr(user_id, "store_choose"),
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton(tr(user_id, "games"), callback_data="store_category:game")],
-                [InlineKeyboardButton(tr(user_id, "apps"), callback_data="store_category:app")],
+                [InlineKeyboardButton(tr(user_id, "apps"), callback_data="apps_menu")],
                 [InlineKeyboardButton(tr(user_id, "back"), callback_data="home:main")],
             ]),
         )
@@ -12538,7 +12612,7 @@ async def text_handler(update, context):
             "🛍️ اختار القسم لي حاب تتصفح:",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🎮 الألعاب", callback_data="store_category:game")],
-                [InlineKeyboardButton("📱 التطبيقات", callback_data="store_category:app")],
+                [InlineKeyboardButton("📱 التطبيقات", callback_data="apps_menu")],
             ])
         )
         return
@@ -12546,7 +12620,7 @@ async def text_handler(update, context):
     if text == "🎮 الألعاب":
         await show_store(message, user_id, "game", context=context); return
     if text == "📱 التطبيقات":
-        await show_store(message, user_id, "app", context=context); return
+        await show_apps_menu(message, user_id); return
     if text in ("🎁 إشتري بنقاطي", "⭐ نقاطي"):
         await show_points_shop(message, user_id); return
     if text in ("🎯 الإحالة والنقاط", "🎯 الإحالة"):
