@@ -14,7 +14,7 @@ import secrets
 import threading
 import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote
+from urllib.parse import unquote, quote
 from types import SimpleNamespace
 
 from telegram import (
@@ -947,6 +947,7 @@ ADMIN_SUBMENUS = {
     ],
     "🛍️ إدارة المتجر": [
         ["➕ إضافة", "🎮 إدارة الألعاب"],
+        ["🔌 ربط TopLexCard"],
         ["🎟️ بطاقات QR"],
         ["✨ إدارة إيموجيات Premium"],
         ["🔙 لوحة الإدارة"],
@@ -994,6 +995,236 @@ def db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+
+# ===== TopLexCard supplier integration (isolated tables; legacy store data is untouched) =====
+TOPLEX_BASE_URL = "https://toplexcard.com/api/v1"
+
+
+def toplex_api_request(method, path, payload=None, timeout=25):
+    """Synchronous, bounded HTTP helper. Never logs or exposes the API key."""
+    import urllib.request
+    import urllib.error
+    api_key = (os.getenv("TOPLEXCARD_API_KEY") or "").strip()
+    if not api_key:
+        raise RuntimeError("TOPLEXCARD_API_KEY غير مضبوط في إعدادات الاستضافة.")
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        TOPLEX_BASE_URL + path, data=body, method=method.upper(),
+        headers={"X-Api-Key": api_key, "Accept": "application/json", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", "replace")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try: detail = json.loads(raw)
+        except Exception: detail = {"error": {"code": "HTTP_ERROR"}}
+        code = (detail.get("error") or {}).get("code", "HTTP_ERROR") if isinstance(detail, dict) else "HTTP_ERROR"
+        raise RuntimeError(f"TopLexCard HTTP {exc.code}: {code}") from None
+    except Exception as exc:
+        raise RuntimeError(f"تعذر الاتصال بـ TopLexCard: {type(exc).__name__}") from None
+
+
+def init_toplex_tables():
+    with db() as conn:
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS toplex_products (
+            external_id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', category TEXT DEFAULT '',
+            supplier_price REAL DEFAULT 0, currency TEXT DEFAULT 'USD', available INTEGER DEFAULT 0,
+            pricing_type TEXT DEFAULT 'fixed', min_quantity REAL DEFAULT 0, max_quantity REAL DEFAULT 0,
+            unit_name TEXT DEFAULT '', enabled INTEGER DEFAULT 0, local_game_id INTEGER DEFAULT NULL,
+            local_offer_id INTEGER DEFAULT NULL, mapping_mode TEXT DEFAULT '', updated_at TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS toplex_supplier_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, local_order_id INTEGER NOT NULL UNIQUE,
+            external_id TEXT NOT NULL, client_reference TEXT NOT NULL UNIQUE,
+            supplier_reference TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'prepared',
+            target TEXT DEFAULT '', quantity REAL DEFAULT 1, max_price REAL DEFAULT 0,
+            response_json TEXT DEFAULT '', created_at TEXT DEFAULT '', updated_at TEXT DEFAULT ''
+        );
+        """)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(toplex_supplier_orders)").fetchall()}
+        for name, definition in (("supplier_status", "TEXT DEFAULT ''"), ("last_error", "TEXT DEFAULT ''"), ("submitted_at", "TEXT DEFAULT ''")):
+            if name not in cols:
+                conn.execute(f"ALTER TABLE toplex_supplier_orders ADD COLUMN {name} {definition}")
+
+
+def toplex_order_reference(local_order_id):
+    return f"SERADJ-{int(local_order_id)}"
+
+
+async def toplex_submit_local_order(local_order_id):
+    """Submit one paid/approved local order with a stable idempotency reference."""
+    with db() as conn:
+        row = conn.execute("""SELECT o.id,o.player_id,o.offer_id,o.status,p.external_id,p.available,p.pricing_type,p.supplier_price,p.currency
+            FROM orders o JOIN toplex_products p ON p.local_offer_id=o.offer_id AND p.enabled=1
+            WHERE o.id=? LIMIT 1""", (int(local_order_id),)).fetchone()
+        if not row:
+            return None
+        if row["pricing_type"] != "fixed":
+            raise RuntimeError("هذا المنتج يعتمد تسعير quote حسب الكمية، ولم يتم تفعيل شرائه آليًا بعد.")
+        if not int(row["available"] or 0):
+            raise RuntimeError("المنتج غير متاح لدى المورد حاليًا.")
+        existing = conn.execute("SELECT * FROM toplex_supplier_orders WHERE local_order_id=?", (int(local_order_id),)).fetchone()
+        if existing and existing["status"] in ("pending", "completed", "failed"):
+            return dict(existing)
+        reference = existing["client_reference"] if existing else toplex_order_reference(local_order_id)
+        target = str(row["player_id"] or "").strip()
+        if not target:
+            raise RuntimeError("بيانات الحساب/المعرّف المطلوبة للمورد غير موجودة في الطلب.")
+        max_price = float(row["supplier_price"] or 0)
+        if not existing:
+            conn.execute("""INSERT INTO toplex_supplier_orders
+                (local_order_id,external_id,client_reference,status,target,quantity,max_price,created_at,updated_at)
+                VALUES(?,?,?,'prepared',?,1,?,?,?)""", (int(local_order_id), row["external_id"], reference, target, max_price, now_text(), now_text()))
+        else:
+            conn.execute("UPDATE toplex_supplier_orders SET target=?,max_price=?,updated_at=? WHERE local_order_id=?", (target,max_price,now_text(),int(local_order_id)))
+    payload = {"external_service_id": str(row["external_id"]), "client_reference": reference, "target": target, "max_price": max_price}
+    try:
+        result = await asyncio.to_thread(toplex_api_request, "POST", "/pub/orders", payload)
+    except Exception as exc:
+        # Keep the stable reference; never create a new reference on retry.
+        with db() as conn:
+            conn.execute("UPDATE toplex_supplier_orders SET status='unknown',last_error=?,updated_at=? WHERE local_order_id=?", (str(exc)[:500],now_text(),int(local_order_id)))
+        raise RuntimeError("نتيجة إرسال الطلب غير مؤكدة. لا تعاود الشراء بمرجع جديد؛ افحص الطلب لدى المورد أولًا.") from None
+    if not isinstance(result, dict): result = {"raw": str(result)}
+    data = result.get("order", result)
+    supplier_status = str(data.get("status", "pending")).lower()
+    if supplier_status not in ("pending", "completed", "failed"):
+        supplier_status = "pending"
+    supplier_ref = str(data.get("reference") or data.get("id") or reference)
+    with db() as conn:
+        conn.execute("""UPDATE toplex_supplier_orders SET supplier_reference=?,status=?,supplier_status=?,response_json=?,last_error='',submitted_at=?,updated_at=? WHERE local_order_id=?""", (supplier_ref,supplier_status,supplier_status,json.dumps(result,ensure_ascii=False)[:12000],now_text(),now_text(),int(local_order_id)))
+    return {"status": supplier_status, "supplier_reference": supplier_ref, "client_reference": reference, "external_id": row["external_id"]}
+
+
+async def toplex_refresh_local_order(local_order_id):
+    with db() as conn:
+        row = conn.execute("SELECT client_reference,status,supplier_reference FROM toplex_supplier_orders WHERE local_order_id=?", (int(local_order_id),)).fetchone()
+    if not row: raise RuntimeError("لا يوجد طلب مورد مرتبط بهذا الطلب المحلي.")
+    if row["status"] in ("completed", "failed"):
+        return row["status"]
+    reference = row["client_reference"]
+    result = await asyncio.to_thread(toplex_api_request, "GET", "/pub/orders/" + quote(str(reference), safe=""))
+    data = result.get("order", result) if isinstance(result, dict) else {}
+    status = str(data.get("status", "pending")).lower()
+    if status not in ("pending", "completed", "failed"): status = "pending"
+    with db() as conn:
+        conn.execute("UPDATE toplex_supplier_orders SET status=?,supplier_status=?,response_json=?,last_error='',updated_at=? WHERE local_order_id=?", (status,status,json.dumps(result,ensure_ascii=False)[:12000],now_text(),int(local_order_id)))
+    return status
+
+
+async def toplex_margin_command(update, context):
+    if not is_admin(update.effective_user.id): return
+    try:
+        if len(context.args) != 2: raise ValueError
+        customer, trader = float(context.args[0]), float(context.args[1])
+        if not (0 <= customer <= 500 and 0 <= trader <= 500): raise ValueError
+    except ValueError:
+        await update.effective_message.reply_text("الصيغة: /tplexmargin 20 10 — النسب من 0 إلى 500."); return
+    set_setting("toplex_customer_margin", str(customer))
+    set_setting("toplex_trader_margin", str(trader))
+    changed = 0
+    with db() as conn:
+        linked = conn.execute("SELECT external_id,supplier_price,local_offer_id FROM toplex_products WHERE enabled=1 AND local_offer_id IS NOT NULL AND pricing_type='fixed'").fetchall()
+        for product in linked:
+            base = float(product["supplier_price"] or 0)
+            retail = base * (1 + customer / 100)
+            wholesale = base * (1 + trader / 100)
+            conn.execute("UPDATE offers SET price_baridi=0,price_baridi_trader=0,price_usd=?,price_usd_trader=? WHERE id=?", (retail, wholesale, product["local_offer_id"]))
+            changed += 1
+    await update.effective_message.reply_text(f"✅ تم ضبط الربح: الزبون {customer:g}%، التاجر {trader:g}%.\nتم تحديث أسعار {changed} عرض مرتبط. Flexy يبقى على زيادة المتجر الحالية.")
+
+
+async def toplex_check_command(update, context):
+    if not is_admin(update.effective_user.id): return
+    if not context.args:
+        await update.effective_message.reply_text("الصيغة: /tplexcheck رقم_الطلب_المحلي")
+        return
+    try: order_id = int(context.args[0])
+    except ValueError:
+        await update.effective_message.reply_text("رقم الطلب غير صالح."); return
+    try:
+        status = await toplex_refresh_local_order(order_id)
+        await update.effective_message.reply_text(f"📦 حالة طلب المورد للطلب #{order_id}: {status}\nإذا أصبحت completed يمكنك اعتماد إكمال الطلب من لوحة الطلبات. إذا failed، ارفض الطلب من اللوحة لإرجاع رصيد المحفظة حسب النظام الحالي.")
+    except Exception as exc:
+        await update.effective_message.reply_text(f"⚠️ تعذر تحديث حالة المورد: {str(exc)[:500]}")
+
+
+async def toplex_admin_command(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    if not (os.getenv("TOPLEXCARD_API_KEY") or "").strip():
+        await update.effective_message.reply_text("🔌 TopLexCard\n❌ متغير TOPLEXCARD_API_KEY غير مضبوط في FadeHost. أضفه في Environment Variables ثم أعد تشغيل البوت.")
+        return
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 جلب / تحديث الكتالوج", callback_data="tplex:sync")],
+        [InlineKeyboardButton("📦 عرض منتجات المورد", callback_data="tplex:list:0")],
+        [InlineKeyboardButton("💰 إعداد نسب الربح", callback_data="tplex:margins")],
+        [InlineKeyboardButton("📊 رصيد المورد", callback_data="tplex:balance")],
+    ])
+    await update.effective_message.reply_text("🔌 إدارة ربط TopLexCard\n\nاستيراد المنتجات لا ينشئ طلبات شراء لدى المورد. اختر العملية:", reply_markup=kb)
+
+
+async def toplex_sync_catalog():
+    """Fetch every catalog page; short pages do not terminate pagination."""
+    page, limit, total = 1, 200, 0
+    while True:
+        data = await asyncio.to_thread(toplex_api_request, "GET", f"/pub/catalog?page={page}&limit={limit}")
+        items = data.get("items", []) if isinstance(data, dict) else []
+        if not items:
+            break
+        with db() as conn:
+            for item in items:
+                external_id = str(item.get("external_id", "")).strip()
+                if not external_id:
+                    continue
+                conn.execute("""INSERT INTO toplex_products
+                    (external_id,name,category,supplier_price,currency,available,pricing_type,min_quantity,max_quantity,unit_name,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(external_id) DO UPDATE SET name=excluded.name,category=excluded.category,
+                    supplier_price=excluded.supplier_price,currency=excluded.currency,available=excluded.available,
+                    pricing_type=excluded.pricing_type,min_quantity=excluded.min_quantity,max_quantity=excluded.max_quantity,
+                    unit_name=excluded.unit_name,updated_at=excluded.updated_at""",
+                    (external_id, str(item.get("name", "")), str(item.get("category", "")), float(item.get("price") or 0),
+                     str(item.get("currency", "USD")), int(bool(item.get("available"))), str(item.get("pricing_type", "fixed")),
+                     float(item.get("min_quantity") or 0), float(item.get("max_quantity") or 0), str(item.get("unit_name", "")), now_text()))
+                # Keep linked fixed-price offers synchronized with supplier cost and configured margins.
+                linked = conn.execute("SELECT enabled,local_offer_id FROM toplex_products WHERE external_id=?", (external_id,)).fetchone()
+                if linked and int(linked["enabled"] or 0) and linked["local_offer_id"] and str(item.get("pricing_type", "fixed")) == "fixed":
+                    supplier_price = float(item.get("price") or 0)
+                    retail = supplier_price * (1 + float(get_setting("toplex_customer_margin", "20")) / 100)
+                    wholesale = supplier_price * (1 + float(get_setting("toplex_trader_margin", "10")) / 100)
+                    conn.execute("UPDATE offers SET price_baridi=0,price_baridi_trader=0,price_usd=?,price_usd_trader=? WHERE id=?", (retail, wholesale, linked["local_offer_id"]))
+                total += 1
+        page += 1
+        if page > 10000:
+            raise RuntimeError("توقف جلب الكتالوج بعد تجاوز حد الصفحات الوقائي.")
+    return total
+
+
+def toplex_product_keyboard(offset=0, page_size=8):
+    with db() as conn:
+        rows = conn.execute("SELECT external_id,name,category,enabled,pricing_type FROM toplex_products ORDER BY name LIMIT ? OFFSET ?", (page_size, offset)).fetchall()
+        total = int(conn.execute("SELECT COUNT(*) FROM toplex_products").fetchone()[0])
+    kb=[]
+    for r in rows:
+        mark = "🟢" if int(r["enabled"] or 0) else "⚪"
+        kb.append([InlineKeyboardButton(f"{mark} {r['name'][:38]} · {r['pricing_type']}", callback_data=f"tplex:item:{r['external_id']}")])
+    nav=[]
+    if offset: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"tplex:list:{max(0,offset-page_size)}"))
+    if offset+page_size < total: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"tplex:list:{offset+page_size}"))
+    if nav: kb.append(nav)
+    kb.append([InlineKeyboardButton("🔙 القائمة", callback_data="tplex:home")])
+    return InlineKeyboardMarkup(kb), total
+
+
+def toplex_margin_values():
+    return get_setting("toplex_customer_margin", "20"), get_setting("toplex_trader_margin", "10")
+
 
 
 def get_setting(key, default=""):
@@ -5536,6 +5767,77 @@ async def callback_handler(update, context):
     # a group/admin terminal order action is normalized to status:... below.
     group_order_terminal_action = False
 
+    if data.startswith("tplex:"):
+        if not is_admin(user_id):
+            await query.answer("هذا القسم خاص بالإدارة.", show_alert=True); return
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else "home"
+        if action == "home":
+            await query.answer()
+            await edit_query_message(query, "🔌 إدارة TopLexCard", reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 جلب / تحديث الكتالوج", callback_data="tplex:sync")],
+                [InlineKeyboardButton("📦 عرض منتجات المورد", callback_data="tplex:list:0")],
+                [InlineKeyboardButton("💰 إعداد نسب الربح", callback_data="tplex:margins")],
+                [InlineKeyboardButton("📊 رصيد المورد", callback_data="tplex:balance")],
+            ])); return
+        if action == "sync":
+            await query.answer("جارٍ جلب الكتالوج…")
+            try:
+                count = await toplex_sync_catalog()
+                await edit_query_message(query, f"✅ اكتمل تحديث كتالوج TopLexCard.\nعدد العناصر التي تمت مزامنتها: {count}\n\nلم يتم تفعيل أو شراء أي منتج تلقائيًا.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("عرض المنتجات", callback_data="tplex:list:0")],[InlineKeyboardButton("رجوع",callback_data="tplex:home")]]))
+            except Exception as exc:
+                await edit_query_message(query, f"❌ فشل تحديث الكتالوج:\n{str(exc)[:700]}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع",callback_data="tplex:home")]]))
+            return
+        if action == "list":
+            offset = max(0, int(parts[2])) if len(parts)>2 else 0
+            kb,total=toplex_product_keyboard(offset)
+            await query.answer()
+            await edit_query_message(query, f"📦 كتالوج المورد — {total} منتج\n⚪ غير مربوط / 🟢 مفعّل. اختار منتجًا لمراجعته:", reply_markup=kb); return
+        if action == "item" and len(parts) >= 3:
+            ext_id=":".join(parts[2:])
+            with db() as conn: r=conn.execute("SELECT * FROM toplex_products WHERE external_id=?",(ext_id,)).fetchone()
+            if not r: await query.answer("المنتج غير موجود",show_alert=True); return
+            await query.answer()
+            body=(f"📦 {r['name']}\n\nالمعرف: {r['external_id']}\nالفئة: {r['category']}\nسعر المورد: {r['supplier_price']} {r['currency']}\nالتوفر: {'متاح' if r['available'] else 'غير متاح'}\nنوع التسعير: {r['pricing_type']}\n\n" + (f"الكمية: {r['min_quantity']} إلى {r['max_quantity']} {r['unit_name']}\n" if r['pricing_type']=='quote' else "") + f"الحالة المحلية: {'مفعّل' if r['enabled'] else 'غير مربوط'}")
+            kb=[[InlineKeyboardButton("🔗 ربط بعرض موجود",callback_data=f"tplex:link:{ext_id}")],[InlineKeyboardButton("➕ إنشاء تطبيق وعرض جديد",callback_data=f"tplex:create:{ext_id}")],[InlineKeyboardButton("⏯️ تفعيل / تعطيل",callback_data=f"tplex:toggle:{ext_id}")],[InlineKeyboardButton("⬅️ رجوع",callback_data="tplex:list:0")]]
+            await edit_query_message(query,body,reply_markup=InlineKeyboardMarkup(kb)); return
+        if action == "toggle" and len(parts)>=3:
+            ext_id=":".join(parts[2:])
+            with db() as conn: conn.execute("UPDATE toplex_products SET enabled=CASE enabled WHEN 1 THEN 0 ELSE 1 END,updated_at=? WHERE external_id=?",(now_text(),ext_id))
+            await query.answer("تم تحديث التفعيل.",show_alert=True)
+            with db() as conn: r=conn.execute("SELECT * FROM toplex_products WHERE external_id=?",(ext_id,)).fetchone()
+            await edit_query_message(query,f"📦 {r['name']}\nالحالة: {'مفعّل' if r['enabled'] else 'معطّل'}\n\nملاحظة: التفعيل وحده لا ينشئ عملية شراء لدى المورد.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع",callback_data=f"tplex:item:{ext_id}")]])); return
+        if action == "link" and len(parts)>=3:
+            ext_id=":".join(parts[2:]); context.user_data["toplex_link_external_id"]=ext_id
+            await query.answer(); await query.message.reply_text("أرسل رقم العرض المحلي (Offer ID) الذي تريد ربطه بهذا المنتج. تأكد أنه عرض تطبيق وليس لعبة. /cancel للإلغاء."); return
+        if action == "create" and len(parts)>=3:
+            ext_id=":".join(parts[2:])
+            with db() as conn: r=conn.execute("SELECT * FROM toplex_products WHERE external_id=?",(ext_id,)).fetchone()
+            if not r: await query.answer("المنتج غير موجود",show_alert=True); return
+            if r["pricing_type"] != "fixed": await query.answer("هذا المنتج يعتمد quote حسب الكمية؛ لا يمكن إنشاؤه كعرض ثابت.",show_alert=True); return
+            if not int(r["available"] or 0): await query.answer("المنتج غير متاح لدى المورد حاليًا.",show_alert=True); return
+            with db() as conn:
+                cur=conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(r["name"],"📱",1,"Imported from TopLexCard","أدخل بيانات الحساب أو المعرّف حسب متطلبات التطبيق","id","none","app"))
+                gid=cur.lastrowid
+                customer=float(r["supplier_price"])*(1+float(get_setting("toplex_customer_margin","20"))/100)
+                trader=float(r["supplier_price"])*(1+float(get_setting("toplex_trader_margin","10"))/100)
+                cur=conn.execute("INSERT INTO offers(game_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,price_usd,price_usd_trader,active,sort_order) VALUES(?,?,?,?,?,?,?,?,1,0)",(gid,r["name"],0,0,0,0,customer,trader))
+                oid=cur.lastrowid
+                conn.execute("UPDATE toplex_products SET enabled=1,local_game_id=?,local_offer_id=?,mapping_mode='created',updated_at=? WHERE external_id=?",(gid,oid,now_text(),ext_id))
+            await query.answer("تم إنشاء التطبيق والعرض.",show_alert=True)
+            await edit_query_message(query,f"✅ تم إنشاء تطبيق محلي وربطه بالمنتج.\nGame ID: {gid}\nOffer ID: {oid}\n\nالسعر بالدولار: زبون {customer:.2f}$ / تاجر {trader:.2f}$.\nFlexy يبقى محسوبًا بآلية المتجر الحالية.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع",callback_data=f"tplex:item:{ext_id}")]])); return
+        if action == "margins":
+            c,t=toplex_margin_values(); await query.answer()
+            await edit_query_message(query,f"💰 نسب الربح الحالية\nالزبون: {c}%\nالتاجر: {t}%\n\nلتعديلها أرسل: /tplexmargin نسبة_الزبون نسبة_التاجر\nمثال: /tplexmargin 20 10",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع",callback_data="tplex:home")]])); return
+        if action == "balance":
+            await query.answer("جارٍ جلب الرصيد…")
+            try:
+                result=await asyncio.to_thread(toplex_api_request,"GET","/pub/balance")
+                await edit_query_message(query,"📊 رصيد المورد:\n"+json.dumps(result,ensure_ascii=False)[:1200],reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع",callback_data="tplex:home")]]))
+            except Exception as exc: await edit_query_message(query,f"❌ {str(exc)[:700]}",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع",callback_data="tplex:home")]]))
+            return
+        await query.answer("عملية غير معروفة",show_alert=True); return
+
     if data.startswith("rate_prompt:"):
         public_summary = get_public_rating_summary()
         await query.answer("اختار عدد النجوم اللي تحب تضيّو ⭐")
@@ -8657,14 +8959,29 @@ async def callback_handler(update, context):
                 return
 
             customer_id = order["user_id"]
+            supplier_linked = conn.execute("SELECT external_id FROM toplex_products WHERE local_offer_id=? AND enabled=1 LIMIT 1", (order["offer_id"],)).fetchone()
             if order["status"] == new_status:
-                try: await query.answer("هذه الحالة مطبقة بالفعل؛ لم يتم تكرار أي عملية.", show_alert=True)
-                except Exception: pass
-                return
+                retry_supplier = False
+                if supplier_linked and new_status == "processing":
+                    supplier_row = conn.execute("SELECT status FROM toplex_supplier_orders WHERE local_order_id=?", (order_id,)).fetchone()
+                    retry_supplier = not supplier_row or supplier_row["status"] in ("unknown", "prepared")
+                if not retry_supplier:
+                    try: await query.answer("هذه الحالة مطبقة بالفعل؛ لم يتم تكرار أي عملية.", show_alert=True)
+                    except Exception: pass
+                    return
             if order["status"] in ("completed", "rejected"):
                 try: await query.answer("الطلب مغلق نهائيًا ولا يمكن تغيير حالته مرة أخرى.", show_alert=True)
                 except Exception: pass
                 return
+            # For mapped TopLexCard app offers, supplier submission happens only
+            # after the admin approves payment by choosing Processing.
+            if supplier_linked and new_status == "processing":
+                pass
+            elif supplier_linked and new_status == "completed":
+                supplier_row = conn.execute("SELECT status FROM toplex_supplier_orders WHERE local_order_id=?", (order_id,)).fetchone()
+                if not supplier_row or supplier_row["status"] != "completed":
+                    await query.answer("لا يمكن إكمال الطلب قبل تأكيد المورد أن الشحن اكتمل. استخدم /tplexcheck " + str(order_id), show_alert=True)
+                    return
             # Rewards are granted only once, on the first transition to completed.
             if new_status == "completed" and order["status"] != "completed" and not int(order["points_awarded"] or 0):
                 amount = max(0.0, float(order["price"] or 0))
@@ -8693,6 +9010,22 @@ async def callback_handler(update, context):
                     conn.execute("UPDATE orders SET player_id = '[تم حذف بيانات الدخول بعد المعالجة]' WHERE id = ?", (order_id,))
             conn.execute("UPDATE orders SET status = ? WHERE id = ?", (new_status, order_id))
 
+        if supplier_linked and new_status == "processing":
+            try:
+                supplier_result = await toplex_submit_local_order(order_id)
+                if supplier_result:
+                    supplier_status = supplier_result.get("status", "pending")
+                    if supplier_status == "failed":
+                        # Use the existing rejection/refund path on the next admin action;
+                        # do not claim completion or automatically resubmit.
+                        await query.answer("المورد رفض الطلب. افحصه ثم اختر رفض الطلب لإرجاع الرصيد.", show_alert=True)
+                    else:
+                        await query.answer("تم إرسال الطلب للمورد. الحالة: " + supplier_status, show_alert=True)
+                else:
+                    await query.answer("تعذر العثور على ربط المورد لهذا العرض.", show_alert=True)
+            except Exception as exc:
+                await query.answer("تعذر تأكيد إرسال الطلب: " + str(exc)[:180], show_alert=True)
+                return
         status_text = status_label(new_status)
         # Restore the original sequential public order reference (e.g. REQ000758).
         order_ref = f"REQ{int(order_id):06d}"
@@ -9901,6 +10234,34 @@ async def text_handler(update, context):
         return
     user_id = update.effective_user.id
     text = (message.text or "").strip()
+    if is_admin(user_id) and context.user_data.get("toplex_link_external_id"):
+        ext_id=context.user_data.pop("toplex_link_external_id")
+        try: offer_id=int(text)
+        except ValueError:
+            await update.message.reply_text("❌ أرسل رقم عرض صحيحًا، أو /cancel للإلغاء."); context.user_data["toplex_link_external_id"]=ext_id; return
+        with db() as conn:
+            row=conn.execute("SELECT f.id,f.game_id,g.category FROM offers f JOIN games g ON g.id=f.game_id WHERE f.id=?",(offer_id,)).fetchone()
+            product=conn.execute("SELECT * FROM toplex_products WHERE external_id=?",(ext_id,)).fetchone()
+            if not row or str(row["category"] or "game") != "app":
+                context.user_data["toplex_link_external_id"]=ext_id
+                await update.message.reply_text("❌ العرض غير موجود أو ليس ضمن التطبيقات. أرسل Offer ID لتطبيق صحيح."); return
+            if not product:
+                await update.message.reply_text("❌ منتج المورد غير موجود."); return
+            if product["pricing_type"] != "fixed":
+                context.user_data["toplex_link_external_id"] = ext_id
+                await update.message.reply_text("❌ هذا المنتج يعتمد تسعير quote حسب الكمية. لا تربطه بعرض ثابت؛ يلزمه مسار كمية وتسعير مباشر قبل الشراء.")
+                return
+            if not int(product["available"] or 0):
+                context.user_data["toplex_link_external_id"] = ext_id
+                await update.message.reply_text("❌ المنتج غير متاح لدى المورد حاليًا.")
+                return
+            supplier=float(product["supplier_price"] or 0)
+            customer=supplier*(1+float(get_setting("toplex_customer_margin","20"))/100)
+            trader=supplier*(1+float(get_setting("toplex_trader_margin","10"))/100)
+            conn.execute("UPDATE offers SET price_baridi=0,price_baridi_trader=0,price_usd=?,price_usd_trader=? WHERE id=?",(customer,trader,offer_id))
+            conn.execute("UPDATE toplex_products SET enabled=1,local_game_id=?,local_offer_id=?,mapping_mode='linked',updated_at=? WHERE external_id=?",(row["game_id"],offer_id,now_text(),ext_id))
+        await update.message.reply_text(f"✅ تم ربط المنتج بالعرض #{offer_id}.\nسعر المورد: {supplier:.2f}$\nالزبون (+{get_setting('toplex_customer_margin','20')}%): {customer:.2f}$\nالتاجر (+{get_setting('toplex_trader_margin','10')}%): {trader:.2f}$\nFlexy لم يتم تغيير آليته.")
+        return
 
     qr_step = context.user_data.get("qr_admin_step")
     if is_admin(user_id) and qr_step and qr_step.get("step") == "assign_customer":
@@ -11961,6 +12322,9 @@ async def text_handler(update, context):
             await show_admin_panel(update, context)
             return
 
+        if text == "🔌 ربط TopLexCard":
+            await toplex_admin_command(update, context)
+            return
         if text == "➕ إضافة":
             await message.reply_text("➕ اختار واش تحب تزيد:", reply_markup=ReplyKeyboardMarkup([["➕ إضافة لعبة", "➕ إضافة عرض"], ["🔙 لوحة الإدارة"]], resize_keyboard=True, is_persistent=True))
             return
@@ -12404,6 +12768,7 @@ def main():
 
     # إنشاء قاعدة البيانات وتجهيزها
     init_db()
+    init_toplex_tables()
 
     # إنشاء التطبيق
     # Give Telegram API requests more time and keep retrying during temporary
@@ -12441,6 +12806,9 @@ def main():
     app.add_handler(CommandHandler("id", myid))
     app.add_handler(CommandHandler("ids", ids_command))
     app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(CommandHandler("toplex", toplex_admin_command))
+    app.add_handler(CommandHandler("tplexmargin", toplex_margin_command))
+    app.add_handler(CommandHandler("tplexcheck", toplex_check_command))
     app.add_handler(CommandHandler("ordergames", order_games_command))
     app.add_handler(CommandHandler("setordergroup", set_order_group_command))
     app.add_handler(CommandHandler("settradergroup", set_trader_group_command))
