@@ -1055,6 +1055,26 @@ def init_toplex_tables():
         for name, definition in (("supplier_status", "TEXT DEFAULT ''"), ("last_error", "TEXT DEFAULT ''"), ("submitted_at", "TEXT DEFAULT ''")):
             if name not in cols:
                 conn.execute(f"ALTER TABLE toplex_supplier_orders ADD COLUMN {name} {definition}")
+        order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+        if "supplier_quantity" not in order_cols:
+            conn.execute("ALTER TABLE orders ADD COLUMN supplier_quantity INTEGER NOT NULL DEFAULT 1")
+        if "supplier_quote_price" not in order_cols:
+            conn.execute("ALTER TABLE orders ADD COLUMN supplier_quote_price REAL NOT NULL DEFAULT 0")
+
+
+async def toplex_get_quote(external_id, quantity):
+    """Fetch the supplier's exact total for a variable-quantity product."""
+    result = await asyncio.to_thread(
+        toplex_api_request, "POST", "/pub/quote",
+        {"product_id": str(external_id), "quantity": int(quantity)},
+    )
+    if not isinstance(result, dict) or result.get("total_price") is None:
+        raise RuntimeError("ردّ تسعير المورد غير مكتمل.")
+    return {
+        "quantity": int(result.get("quantity", quantity)),
+        "total_price": float(result["total_price"]),
+        "currency": str(result.get("currency", "USD")).upper(),
+    }
 
 
 def toplex_order_reference(local_order_id):
@@ -1064,30 +1084,42 @@ def toplex_order_reference(local_order_id):
 async def toplex_submit_local_order(local_order_id):
     """Submit one paid/approved local order with a stable idempotency reference."""
     with db() as conn:
-        row = conn.execute("""SELECT o.id,o.player_id,o.offer_id,o.status,p.external_id,p.available,p.pricing_type,p.supplier_price,p.currency
+        row = conn.execute("""SELECT o.id,o.player_id,o.offer_id,o.status,o.supplier_quantity,o.supplier_quote_price,
+                   p.external_id,p.available,p.pricing_type,p.supplier_price,p.currency
             FROM orders o JOIN toplex_products p ON p.local_offer_id=o.offer_id AND p.enabled=1
             WHERE o.id=? LIMIT 1""", (int(local_order_id),)).fetchone()
         if not row:
             return None
-        if row["pricing_type"] != "fixed":
-            raise RuntimeError("هذا المنتج يعتمد تسعير quote حسب الكمية، ولم يتم تفعيل شرائه آليًا بعد.")
+        if row["pricing_type"] not in ("fixed", "quote"):
+            raise RuntimeError("نوع تسعير المنتج غير مدعوم.")
         if not int(row["available"] or 0):
             raise RuntimeError("المنتج غير متاح لدى المورد حاليًا.")
         existing = conn.execute("SELECT * FROM toplex_supplier_orders WHERE local_order_id=?", (int(local_order_id),)).fetchone()
         if existing and existing["status"] in ("pending", "completed", "failed"):
             return dict(existing)
+        if existing and existing["status"] == "unknown":
+            raise RuntimeError("حالة الطلب لدى المورد غير مؤكدة. افحصها عبر /tplexcheck قبل أي محاولة أخرى؛ لن نكرر الشراء تلقائيًا.")
         reference = existing["client_reference"] if existing else toplex_order_reference(local_order_id)
         target = str(row["player_id"] or "").strip()
         if not target:
             raise RuntimeError("بيانات الحساب/المعرّف المطلوبة للمورد غير موجودة في الطلب.")
-        max_price = float(row["supplier_price"] or 0)
+        quantity = int(row["supplier_quantity"] or 1)
+        if row["pricing_type"] == "quote":
+            max_price = float(row["supplier_quote_price"] or 0)
+            if quantity < 1 or max_price <= 0:
+                raise RuntimeError("كمية الطلب أو سعر المورد المحفوظ غير صالح.")
+        else:
+            quantity = 1
+            max_price = float(row["supplier_price"] or 0)
         if not existing:
             conn.execute("""INSERT INTO toplex_supplier_orders
                 (local_order_id,external_id,client_reference,status,target,quantity,max_price,created_at,updated_at)
-                VALUES(?,?,?,'prepared',?,1,?,?,?)""", (int(local_order_id), row["external_id"], reference, target, max_price, now_text(), now_text()))
+                VALUES(?,?,?,'prepared',?,?,?,?,?)""", (int(local_order_id), row["external_id"], reference, target, quantity, max_price, now_text(), now_text()))
         else:
-            conn.execute("UPDATE toplex_supplier_orders SET target=?,max_price=?,updated_at=? WHERE local_order_id=?", (target,max_price,now_text(),int(local_order_id)))
+            conn.execute("UPDATE toplex_supplier_orders SET target=?,quantity=?,max_price=?,updated_at=? WHERE local_order_id=?", (target,quantity,max_price,now_text(),int(local_order_id)))
     payload = {"external_service_id": str(row["external_id"]), "client_reference": reference, "target": target, "max_price": max_price}
+    if row["pricing_type"] == "quote":
+        payload["quantity"] = quantity
     try:
         result = await asyncio.to_thread(toplex_api_request, "POST", "/pub/orders", payload)
     except Exception as exc:
@@ -1100,7 +1132,7 @@ async def toplex_submit_local_order(local_order_id):
     supplier_status = str(data.get("status", "pending")).lower()
     if supplier_status not in ("pending", "completed", "failed"):
         supplier_status = "pending"
-    supplier_ref = str(data.get("reference") or data.get("id") or reference)
+    supplier_ref = str(data.get("order_reference") or data.get("reference") or data.get("id") or reference)
     with db() as conn:
         conn.execute("""UPDATE toplex_supplier_orders SET supplier_reference=?,status=?,supplier_status=?,response_json=?,last_error='',submitted_at=?,updated_at=? WHERE local_order_id=?""", (supplier_ref,supplier_status,supplier_status,json.dumps(result,ensure_ascii=False)[:12000],now_text(),now_text(),int(local_order_id)))
     return {"status": supplier_status, "supplier_reference": supplier_ref, "client_reference": reference, "external_id": row["external_id"]}
@@ -1113,7 +1145,15 @@ async def toplex_refresh_local_order(local_order_id):
     if row["status"] in ("completed", "failed"):
         return row["status"]
     reference = row["client_reference"]
-    result = await asyncio.to_thread(toplex_api_request, "GET", "/pub/orders/" + quote(str(reference), safe=""))
+    try:
+        result = await asyncio.to_thread(toplex_api_request, "GET", "/pub/orders/" + quote(str(reference), safe=""))
+    except Exception as exc:
+        error_text = str(exc)
+        if "404" in error_text and "ORDER_NOT_FOUND" in error_text:
+            with db() as conn:
+                conn.execute("UPDATE toplex_supplier_orders SET status='prepared',supplier_status='not_found',last_error='ORDER_NOT_FOUND: safe to retry with the same reference',updated_at=? WHERE local_order_id=?", (now_text(), int(local_order_id)))
+            return "not_found_safe_to_retry"
+        raise
     data = result.get("order", result) if isinstance(result, dict) else {}
     status = str(data.get("status", "pending")).lower()
     if status not in ("pending", "completed", "failed"): status = "pending"
@@ -1302,7 +1342,9 @@ async def dispatch_order_to_group(context, order_id, user, draft, player_id, pay
         ])
     caption = (f"🆕 طلب جديد #{order_id}\n\n👤 الزبون: {user.full_name}\n🆔 Telegram ID: {user.id}\n"
                f"🎮 الخدمة: {draft.get('game_name','غير محددة')}\n📦 العرض: {draft.get('offer_name','غير محدد')}\n"
-               f"📋 معلومات الشحن: {player_id or 'لا تتطلب'}\n📱 الجهاز: {draft.get('platform') or 'غير محدد'}\n"
+               f"📋 معلومات الشحن: {player_id or 'لا تتطلب'}\n"
+               + (f"🔢 الكمية: {int(draft.get('supplier_quantity', 1)):,}\n" if int(draft.get('supplier_quantity', 1)) > 1 else "")
+               + f"📱 الجهاز: {draft.get('platform') or 'غير محدد'}\n"
                f"💰 السعر: {price} {draft.get('currency', 'DA')}\n" + f"🎁 النقاط المستخدمة: {points_used}\n💳 الدفع: {payment_method}\n📌 الحالة: قيد الانتظار")
     try:
         photo_ids = list(photo_ids or ([photo.file_id] if photo else []))
@@ -3973,7 +4015,7 @@ async def _expire_cart_checkout(context, user_id, token):
             return
         user_data.pop("cart_checkout_token", None)
         user_data["expired_order_checkout"] = True
-        for key in ("order_draft", "pending_player_id", "awaiting_player_id", "awaiting_login_email", "awaiting_login_password", "pending_login_email", "awaiting_payment_receipt", "cart_checkout_active"):
+        for key in ("order_draft", "pending_player_id", "awaiting_player_id", "awaiting_login_email", "awaiting_login_password", "pending_login_email", "awaiting_payment_receipt", "cart_checkout_active", "awaiting_toplex_quantity", "toplex_quote_for_order", "_toplex_quote_used"):
             user_data.pop(key, None)
         try:
             await context.bot.send_message(chat_id=user_id, text="⏰ انتهت مهلة الدفع (15 دقيقة)، وتم إلغاء العملية تلقائيًا. ابدأ طلبًا جديدًا إذا ما زلت ترغب في الشراء.", reply_markup=main_keyboard(user_id))
@@ -4119,6 +4161,27 @@ async def select_payment(
         )
         return
 
+    with db() as conn:
+        supplier_product = conn.execute("SELECT * FROM toplex_products WHERE local_offer_id=? AND enabled=1 LIMIT 1", (offer_id,)).fetchone()
+    quote_data = context.user_data.get("toplex_quote_for_order") or {}
+    if supplier_product and supplier_product["pricing_type"] == "quote":
+        if quote_data.get("external_id") != supplier_product["external_id"] or quote_data.get("method") != method:
+            context.user_data["awaiting_toplex_quantity"] = {
+                "external_id": supplier_product["external_id"], "min": int(supplier_product["min_quantity"] or 1),
+                "max": int(supplier_product["max_quantity"] or 0), "unit": supplier_product["unit_name"] or "وحدة",
+                "game_id": int(game_id), "offer_id": int(offer_id), "method": method,
+            }
+            await edit_query_message(query,
+                f"📦 هذا العرض يدعم الكمية المتغيرة.\n\n"
+                f"الكمية المسموحة: {int(supplier_product['min_quantity'] or 1):,} إلى {int(supplier_product['max_quantity'] or 0):,} {supplier_product['unit_name'] or 'وحدة'}.\n"
+                "أرسل الكمية المطلوبة كرقم فقط. سنجلب السعر الحقيقي من المورد قبل تأكيد الدفع.\n\nللإلغاء أرسل /cancel"
+            )
+            return
+        if int(quote_data.get("quantity") or 0) < int(supplier_product["min_quantity"] or 1) or int(quote_data.get("quantity") or 0) > int(supplier_product["max_quantity"] or 0):
+            context.user_data.pop("toplex_quote_for_order", None)
+            await edit_query_message(query, "❌ انتهت صلاحية بيانات الكمية. أعد اختيار العرض.")
+            return
+
     currency = "DA"
     if method in ("balance", "balance_usd"):
         currency = "USD" if method == "balance_usd" else "DA"
@@ -4211,6 +4274,19 @@ async def select_payment(
         )
         return
 
+    if supplier_product and supplier_product["pricing_type"] == "quote":
+        supplier_total_usd = float(quote_data.get("total_price") or 0)
+        margin = float(get_setting("toplex_trader_margin", "10") if is_trader(query.from_user.id) else get_setting("toplex_customer_margin", "20"))
+        customer_total_usd = supplier_total_usd * (1 + margin / 100)
+        if method == "balance_usd" or (method == "trader_wallet" and trader_wallet_currency(query.from_user.id) == "USD"):
+            currency = "USD"
+            price = round(customer_total_usd + 1e-9, 2)
+        else:
+            currency = "DA"
+            da_total = int((Decimal(str(customer_total_usd)) * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            price = int((Decimal(da_total) * Decimal("1.18")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)) if method == "flexy" else da_total
+        context.user_data["_toplex_quote_used"] = dict(quote_data)
+
     if method in ("balance", "balance_usd", "trader_wallet"):
         wallet_col = "balance_usd" if currency == "USD" else "balance"
         with db() as conn:
@@ -4238,9 +4314,13 @@ async def select_payment(
         "currency": currency if method.startswith("custom_") or method in ("balance", "balance_usd", "trader_wallet") else "DA",
         "wallet_currency": currency if method in ("balance", "balance_usd", "trader_wallet") else "DA",
         "platform": context.user_data.get("selected_platform", ""),
+        "supplier_quantity": int((context.user_data.get("_toplex_quote_used") or {}).get("quantity", 1)),
+        "supplier_quote_price": float((context.user_data.get("_toplex_quote_used") or {}).get("total_price", 0)),
         "qr_card_id": int(offer["qr_card_id"]) if "qr_card_id" in offer.keys() and offer["qr_card_id"] is not None else None,
         "qr_purchase_key": secrets.token_urlsafe(18) if "qr_card_id" in offer.keys() and offer["qr_card_id"] is not None else "",
     }
+    context.user_data.pop("toplex_quote_for_order", None)
+    context.user_data.pop("_toplex_quote_used", None)
     if context.user_data["order_draft"].get("qr_card_id"):
         with db() as conn:
             qr_card = conn.execute("SELECT duration,capacity,active FROM qr_cards WHERE id=?", (context.user_data["order_draft"]["qr_card_id"],)).fetchone()
@@ -4269,6 +4349,8 @@ async def select_payment(
         selected_method = conn.execute("SELECT * FROM recharge_methods WHERE id=?", (offer["recharge_method_id"],)).fetchone() if "recharge_method_id" in offer.keys() and offer["recharge_method_id"] else None
     custom_prompt = ((selected_method["prompt"] if selected_method else game["player_prompt"]) or "").strip()
     recharge_method = selected_method["method_type"] if selected_method else (game["recharge_method"] if "recharge_method" in game.keys() else "id")
+    if supplier_product and supplier_product["pricing_type"] in ("fixed", "quote"):
+        recharge_method = "id"
     if recharge_method == "login":
         context.user_data["awaiting_login_email"] = True
         prompt = "🔐 أرسل إيميل الحساب المراد شحنه.\nبعدها سيطلب منك كلمة السر.\n\n⚠️ أدخل بيانات الحساب المطلوب شحنه فقط، ولا ترسل بيانات حسابات أخرى."
@@ -4397,7 +4479,7 @@ async def create_qr_wallet_order(message, context, user, draft):
         await message.reply_text(f"🔗 رابط بطاقة Snapchat+ الخاصة بك:\n{url}\n\nاحتفظ بالرابط ولا تشاركه مع أي شخص.", reply_markup=main_keyboard(user.id))
 
         # Clear any stale checkout state after successful instant fulfillment.
-        for key in ("order_draft", "pending_player_id", "awaiting_player_id", "awaiting_login_email", "awaiting_login_password", "pending_login_email", "awaiting_payment_receipt", "cart_checkout_active", "cart_checkout_token"):
+        for key in ("order_draft", "pending_player_id", "awaiting_player_id", "awaiting_login_email", "awaiting_login_password", "pending_login_email", "awaiting_payment_receipt", "cart_checkout_active", "awaiting_toplex_quantity", "toplex_quote_for_order", "_toplex_quote_used", "cart_checkout_token"):
             context.user_data.pop(key, None)
         return True
     except Exception:
@@ -4433,8 +4515,8 @@ async def create_wallet_order(message, context, player_id, user=None):
             return
         conn.execute(f"UPDATE users SET {wallet_col} = {wallet_col} - ?, points = points - ? WHERE user_id = ?", (price, points_used, user.id))
         cursor = conn.execute(
-            "INSERT INTO orders (user_id, game_id, offer_id, player_id, payment_method, price, currency, status, created_at, points_used, platform, wallet_charged) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, 1)",
-            (user.id, draft["game_id"], draft["offer_id"], player_id, draft.get("method", "رصيد المحفظة"), price, wallet_ccy, now_text(), points_used, draft.get("platform", "")),
+            "INSERT INTO orders (user_id, game_id, offer_id, player_id, payment_method, price, currency, status, created_at, points_used, platform, wallet_charged, supplier_quantity, supplier_quote_price) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, 1, ?, ?)",
+            (user.id, draft["game_id"], draft["offer_id"], player_id, draft.get("method", "رصيد المحفظة"), price, wallet_ccy, now_text(), points_used, draft.get("platform", ""), int(draft.get("supplier_quantity", 1)), float(draft.get("supplier_quote_price", 0))),
         )
         order_id = cursor.lastrowid
         if draft.get("cart_mode"):
@@ -4498,6 +4580,11 @@ async def create_order(update, context):
         await update.message.reply_text(
             "❌ أرسل معرف اللاعب أو اكتب: بدون"
         )
+        return
+    with db() as conn:
+        mapped_supplier = conn.execute("SELECT pricing_type FROM toplex_products WHERE local_offer_id=? AND enabled=1 LIMIT 1", (draft.get("offer_id"),)).fetchone()
+    if mapped_supplier and player_id.strip().lower() in ("بدون", "none", "no"):
+        await update.message.reply_text("❌ هذا المنتج يُشحن بالـ Player ID فقط. أرسل المعرّف الصحيح.")
         return
 
     if draft.get("payment_type") in ("balance", "balance_usd", "trader_wallet", "trader_wallet_usd"):
@@ -4862,9 +4949,10 @@ async def photo_handler(update, context):
             """
             INSERT INTO orders (
                 user_id, game_id, offer_id, player_id,
-                payment_method, price, currency, status, created_at, points_used, platform, payment_receipt_file_ids
+                payment_method, price, currency, status, created_at, points_used, platform, payment_receipt_file_ids,
+                supplier_quantity, supplier_quote_price
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user.id,
@@ -4879,6 +4967,8 @@ async def photo_handler(update, context):
                 int(draft.get("points_used", 0)),
                 draft.get("platform", ""),
                 json.dumps(receipt_ids),
+                int(draft.get("supplier_quantity", 1)),
+                float(draft.get("supplier_quote_price", 0)),
             ),
         )
         order_id = cursor.lastrowid
@@ -5839,8 +5929,8 @@ async def callback_handler(update, context):
             if not members:
                 await query.answer("المجموعة غير موجودة", show_alert=True); return
             local_name = next((str(r["local_product_name"] or "").strip() for r in members if str(r["local_product_name"] or "").strip()), members[0]["name"].split(" ",1)[0])
-            available = sum(1 for r in members if int(r["available"] or 0) and r["pricing_type"] == "fixed")
-            body = f"📱 {local_name}\nعدد عروض المورد: {len(members)}\nعروض ثابتة ومتاحة: {available}\n\n" + "\n".join(f"• {r['local_offer_name'] or r['name']} — {r['supplier_price']} {r['currency']}" for r in members[:18])
+            available = sum(1 for r in members if int(r["available"] or 0) and r["pricing_type"] in ("fixed", "quote"))
+            body = f"📱 {local_name}\nعدد عروض المورد: {len(members)}\nعروض متاحة: {available}\n\n" + "\n".join(f"• {r['local_offer_name'] or r['name']} — {r['supplier_price']} {r['currency']}" for r in members[:18])
             kb = [[InlineKeyboardButton("📥 استيراد كل العروض كتطبيق واحد", callback_data=f"tplex:importgroup:{group_key}")], [InlineKeyboardButton("✏️ تعديل اسم التطبيق", callback_data=f"tplex:renameapp:{group_key}")]]
             for offer_row in members[:20]:
                 kb.append([InlineKeyboardButton("✏️ " + str(offer_row["local_offer_name"] or offer_row["name"])[:42], callback_data=f"tplex:renameoffer:{offer_row['external_id']}")])
@@ -5851,9 +5941,9 @@ async def callback_handler(update, context):
             await query.answer(); await query.message.reply_text("أرسل الاسم الجديد للتطبيق. هذا يغيّر الاسم الظاهر داخل متجرك فقط ولا يغيّر معرفات المورد. /cancel للإلغاء."); return
         if action == "importgroup" and len(parts) >= 3:
             group_key = ":".join(parts[2:]); members = toplex_group_products(group_key)
-            eligible = [r for r in members if r["pricing_type"] == "fixed" and int(r["available"] or 0)]
+            eligible = [r for r in members if r["pricing_type"] in ("fixed", "quote") and int(r["available"] or 0)]
             if not eligible:
-                await query.answer("لا توجد عروض ثابتة ومتاحة للاستيراد", show_alert=True); return
+                await query.answer("لا توجد عروض متاحة للاستيراد", show_alert=True); return
             existing_game = next((r["local_game_id"] for r in members if r["local_game_id"]), None)
             local_name = next((str(r["local_product_name"] or "").strip() for r in members if str(r["local_product_name"] or "").strip()), members[0]["name"].split(" ",1)[0])
             created = 0
@@ -5861,7 +5951,7 @@ async def callback_handler(update, context):
                 if existing_game:
                     gid = int(existing_game)
                 else:
-                    cur = conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)", (local_name,"📱",1,"Imported from TopLexCard","أدخل بيانات الحساب أو المعرّف حسب متطلبات التطبيق","id","none","app"))
+                    cur = conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)", (local_name,"📱",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
                     gid = cur.lastrowid
                 for product in eligible:
                     if product["local_offer_id"]:
@@ -5904,10 +5994,10 @@ async def callback_handler(update, context):
             ext_id=":".join(parts[2:])
             with db() as conn: r=conn.execute("SELECT * FROM toplex_products WHERE external_id=?",(ext_id,)).fetchone()
             if not r: await query.answer("المنتج غير موجود",show_alert=True); return
-            if r["pricing_type"] != "fixed": await query.answer("هذا المنتج يعتمد quote حسب الكمية؛ لا يمكن إنشاؤه كعرض ثابت.",show_alert=True); return
+            if r["pricing_type"] not in ("fixed", "quote"): await query.answer("نوع التسعير غير مدعوم.",show_alert=True); return
             if not int(r["available"] or 0): await query.answer("المنتج غير متاح لدى المورد حاليًا.",show_alert=True); return
             with db() as conn:
-                cur=conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(r["name"],"📱",1,"Imported from TopLexCard","أدخل بيانات الحساب أو المعرّف حسب متطلبات التطبيق","id","none","app"))
+                cur=conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(r["name"],"📱",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
                 gid=cur.lastrowid
                 customer=float(r["supplier_price"])*(1+float(get_setting("toplex_customer_margin","20"))/100)
                 trader=float(r["supplier_price"])*(1+float(get_setting("toplex_trader_margin","10"))/100)
@@ -9054,7 +9144,7 @@ async def callback_handler(update, context):
                 retry_supplier = False
                 if supplier_linked and new_status == "processing":
                     supplier_row = conn.execute("SELECT status FROM toplex_supplier_orders WHERE local_order_id=?", (order_id,)).fetchone()
-                    retry_supplier = not supplier_row or supplier_row["status"] in ("unknown", "prepared")
+                    retry_supplier = not supplier_row or supplier_row["status"] == "prepared"
                 if not retry_supplier:
                     try: await query.answer("هذه الحالة مطبقة بالفعل؛ لم يتم تكرار أي عملية.", show_alert=True)
                     except Exception: pass
@@ -12267,6 +12357,39 @@ async def text_handler(update, context):
                 ]),
             )
             return
+
+    # TopLexCard variable-quantity products: quote the exact quantity before payment.
+    pending_toplex_qty = context.user_data.get("awaiting_toplex_quantity")
+    if pending_toplex_qty:
+        if text.lower() == "/cancel":
+            context.user_data.pop("awaiting_toplex_quantity", None)
+            await message.reply_text("تم إلغاء اختيار الكمية.", reply_markup=main_keyboard(user_id))
+            return
+        try:
+            qty = int(text.replace(",", "").replace(" ", ""))
+            if qty < int(pending_toplex_qty["min"]) or qty > int(pending_toplex_qty["max"]):
+                raise ValueError
+        except (TypeError, ValueError):
+            await message.reply_text(f"❌ أدخل عددًا صحيحًا بين {pending_toplex_qty['min']:,} و{pending_toplex_qty['max']:,} {pending_toplex_qty['unit']}.")
+            return
+        try:
+            quote_result = await toplex_get_quote(pending_toplex_qty["external_id"], qty)
+        except Exception as exc:
+            await message.reply_text("❌ تعذر جلب السعر الحقيقي من المورد: " + str(exc)[:350] + "\nحاول مجددًا أو أرسل /cancel.")
+            return
+        context.user_data["toplex_quote_for_order"] = {
+            "external_id": pending_toplex_qty["external_id"], "method": pending_toplex_qty["method"],
+            "quantity": quote_result["quantity"], "total_price": quote_result["total_price"], "currency": quote_result["currency"],
+        }
+        context.user_data.pop("awaiting_toplex_quantity", None)
+        game_id, offer_id, method = pending_toplex_qty["game_id"], pending_toplex_qty["offer_id"], pending_toplex_qty["method"]
+        await message.reply_text(
+            f"✅ تم حساب السعر من المورد للكمية {quote_result['quantity']:,} {pending_toplex_qty['unit']}.\n"
+            f"سعر المورد الإجمالي: {quote_result['total_price']:.2f} {quote_result['currency']}\n\n"
+            "اضغط الزر لمتابعة الطلب بالسعر المحسوب:",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("متابعة إلى الدفع", callback_data=f"pay:{game_id}:{offer_id}:{method}")]])
+        )
+        return
 
     # =========================
     # إكمال طلب الزبون
