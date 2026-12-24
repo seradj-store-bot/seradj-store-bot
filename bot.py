@@ -885,6 +885,7 @@ async def post_init(application):
     _track_sim_lifecycle_task(store_schedule_loop(application), "store-schedule-loop")
     _track_sim_lifecycle_task(marketing_reminder_loop(application), "marketing-reminder-loop")
     _track_sim_lifecycle_task(toplex_status_sync_loop(application), "toplex-status-sync-loop")
+    _track_sim_lifecycle_task(aitoolify_status_sync_loop(application), "aitoolify-status-sync-loop")
     _track_sim_lifecycle_task(
         send_system_log(application.bot, "🟢 تم تشغيل البوت بنجاح.", "START"),
         "startup-system-log",
@@ -997,6 +998,277 @@ def db():
     conn.row_factory = sqlite3.Row
     return conn
 
+
+
+# ===== AIToolify supplier integration (isolated from TopLexCard and Flexy) =====
+AITOOLIFY_BASE_URL = "https://bot.aitoolifystudio.io/api/reseller/v1"
+
+
+def aitoolify_api_request(method, path, payload=None, idempotency_key=None, timeout=30):
+    """Bounded AIToolify HTTP client. API key is read only from the host environment."""
+    import urllib.request, urllib.error
+    api_key = (os.getenv("AITOOLIFY_API_KEY") or "").strip()
+    if not api_key:
+        raise RuntimeError("AITOOLIFY_API_KEY غير مضبوط في إعدادات FadeHost.")
+    body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Authorization": "Bearer " + api_key, "Accept": "application/json", "Content-Type": "application/json"}
+    if idempotency_key:
+        headers["Idempotency-Key"] = str(idempotency_key)
+    req = urllib.request.Request(AITOOLIFY_BASE_URL + path, data=body, method=method.upper(), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", "replace")
+            return int(response.status), (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try: data = json.loads(raw)
+        except Exception: data = {"error": "HTTP_ERROR"}
+        return int(exc.code), data
+    except Exception as exc:
+        raise RuntimeError("AIToolify network error: " + type(exc).__name__) from None
+
+
+def init_aitoolify_tables():
+    with db() as conn:
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS aitoolify_products (
+            supplier_product_id INTEGER PRIMARY KEY, supplier_name TEXT NOT NULL DEFAULT '',
+            supplier_price REAL NOT NULL DEFAULT 0, stock INTEGER, is_unlimited INTEGER NOT NULL DEFAULT 0,
+            requires_email INTEGER NOT NULL DEFAULT 0, requires_account INTEGER NOT NULL DEFAULT 0,
+            product_type TEXT DEFAULT '', warranty TEXT DEFAULT '', warranty_days INTEGER DEFAULT 0,
+            description TEXT DEFAULT '', enabled INTEGER NOT NULL DEFAULT 0,
+            local_game_id INTEGER, local_offer_id INTEGER, local_product_name TEXT DEFAULT '',
+            local_offer_name TEXT DEFAULT '', price_override_usd REAL, trader_price_override_usd REAL, raw_json TEXT DEFAULT '{}', updated_at TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS aitoolify_supplier_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, local_order_id INTEGER NOT NULL UNIQUE,
+            supplier_product_id INTEGER NOT NULL, quantity INTEGER NOT NULL DEFAULT 1, idempotency_key TEXT NOT NULL UNIQUE,
+            supplier_order_ref TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'prepared',
+            supplier_status TEXT DEFAULT '', delivery_sent INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT DEFAULT '', created_at TEXT DEFAULT '', updated_at TEXT DEFAULT ''
+        );
+        """)
+        cols={r["name"] for r in conn.execute("PRAGMA table_info(aitoolify_products)").fetchall()}
+        for name,definition in (("price_override_usd","REAL"),("trader_price_override_usd","REAL")):
+            if name not in cols: conn.execute(f"ALTER TABLE aitoolify_products ADD COLUMN {name} {definition}")
+        order_cols={r["name"] for r in conn.execute("PRAGMA table_info(aitoolify_supplier_orders)").fetchall()}
+        if "quantity" not in order_cols: conn.execute("ALTER TABLE aitoolify_supplier_orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1")
+
+
+def aitoolify_group_key(name):
+    value = re.sub(r"\s+", " ", str(name or "").strip())
+    # Known multi-word brands are grouped as a single app family.
+    low = value.casefold()
+    if low.startswith(("google gemini", "gemini")): return "gemini"
+    if low.startswith(("veo3", "veo 3")): return "veo3"
+    if low.startswith("one state"): return "one state"
+    for brand in ("chatgpt", "netflix", "spotify", "canva", "capcut", "tiktok", "snapchat", "discord", "telegram", "youtube", "microsoft", "office"):
+        if low.startswith(brand): return brand
+    return value.split(" ", 1)[0].casefold() if value else ""
+
+
+def aitoolify_group_products(group_key):
+    with db() as conn: rows = conn.execute("SELECT * FROM aitoolify_products ORDER BY supplier_name").fetchall()
+    return [r for r in rows if aitoolify_group_key(r["supplier_name"]) == group_key]
+
+
+async def aitoolify_sync_catalog():
+    status, data = await asyncio.to_thread(aitoolify_api_request, "GET", "/products")
+    if status != 200 or not isinstance(data, dict) or not data.get("success"):
+        raise RuntimeError("فشل جلب كتالوج AIToolify (HTTP %s)." % status)
+    products = data.get("products") or []
+    count = 0
+    with db() as conn:
+        for item in products:
+            try:
+                pid = int(item["id"])
+                price = float(item.get("price_usdt", item.get("your_cost", item.get("price", 0))) or 0)
+                stock_raw = item.get("stock", item.get("stock_quantity", item.get("quantity")))
+                stock = None if stock_raw is None else int(stock_raw)
+                unlimited = bool(item.get("is_unlimited"))
+                conn.execute("""INSERT INTO aitoolify_products
+                    (supplier_product_id,supplier_name,supplier_price,stock,is_unlimited,requires_email,requires_account,product_type,warranty,warranty_days,description,raw_json,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(supplier_product_id) DO UPDATE SET
+                    supplier_name=excluded.supplier_name,supplier_price=excluded.supplier_price,stock=excluded.stock,
+                    is_unlimited=excluded.is_unlimited,requires_email=excluded.requires_email,requires_account=excluded.requires_account,
+                    product_type=excluded.product_type,warranty=excluded.warranty,warranty_days=excluded.warranty_days,
+                    description=excluded.description,raw_json=excluded.raw_json,updated_at=excluded.updated_at""",
+                    (pid,str(item.get("name") or ""),price,stock,int(unlimited),int(bool(item.get("requires_email"))),int(bool(item.get("requires_account"))),str(item.get("type") or ""),str(item.get("warranty") or ""),int(item.get("warranty_days") or 0),str(item.get("description") or ""),json.dumps(item,ensure_ascii=False),now_text()))
+                linked=conn.execute("SELECT local_offer_id,enabled FROM aitoolify_products WHERE supplier_product_id=?",(pid,)).fetchone()
+                if linked and linked["local_offer_id"]:
+                    available_now=bool(unlimited or (stock is not None and stock>0))
+                    conn.execute("UPDATE offers SET active=? WHERE id=?",(1 if available_now and linked["enabled"] else 0,int(linked["local_offer_id"])))
+                    if linked["enabled"]:
+                        prices=conn.execute("SELECT price_override_usd,trader_price_override_usd FROM aitoolify_products WHERE supplier_product_id=?",(pid,)).fetchone()
+                        retail=float(prices["price_override_usd"]) if prices and prices["price_override_usd"] is not None else price*(1+float(get_setting("aitoolify_customer_margin","20"))/100)
+                        wholesale=float(prices["trader_price_override_usd"]) if prices and prices["trader_price_override_usd"] is not None else price*(1+float(get_setting("aitoolify_trader_margin","10"))/100)
+                        conn.execute("UPDATE offers SET price_usd=?,price_usd_trader=? WHERE id=?",(retail,wholesale,int(linked["local_offer_id"])))
+                count += 1
+            except Exception:
+                logger.exception("Skipping malformed AIToolify catalog item")
+    return count
+
+
+def aitoolify_import_all_products():
+    """Import every currently available supplier product, grouped by app, idempotently."""
+    with db() as conn:
+        rows=conn.execute("SELECT * FROM aitoolify_products ORDER BY supplier_name").fetchall()
+    groups={}
+    for row in rows: groups.setdefault(aitoolify_group_key(row["supplier_name"]),[]).append(row)
+    created=linked=0
+    for key,members in groups.items():
+        eligible=[r for r in members if r["is_unlimited"] or (r["stock"] is not None and int(r["stock"])>0)]
+        if not eligible: continue
+        local_name=next((str(r["local_product_name"] or "").strip() for r in members if str(r["local_product_name"] or "").strip()),members[0]["supplier_name"].split(" ",1)[0])
+        with db() as conn:
+            existing=next((r["local_game_id"] for r in members if r["local_game_id"]),None)
+            gid=int(existing) if existing else conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(local_name,"📱",1,"Imported from AIToolify","","none","none","app")).lastrowid
+            method=conn.execute("SELECT id FROM recharge_methods WHERE game_id=? AND active=1 ORDER BY id LIMIT 1",(gid,)).fetchone()
+            mid=int(method["id"]) if method else conn.execute("INSERT INTO recharge_methods(game_id,title,method_type,prompt,active) VALUES(?,?,?,?,1)",(gid,"بدون بيانات إضافية","none","")).lastrowid
+            for r in eligible:
+                customer=float(r["price_override_usd"]) if r["price_override_usd"] is not None else float(r["supplier_price"] or 0)*(1+float(get_setting("aitoolify_customer_margin","20"))/100)
+                trader=float(r["trader_price_override_usd"]) if r["trader_price_override_usd"] is not None else float(r["supplier_price"] or 0)*(1+float(get_setting("aitoolify_trader_margin","10"))/100)
+                oid=r["local_offer_id"]
+                if oid:
+                    conn.execute("UPDATE offers SET recharge_method_id=?,price_usd=?,price_usd_trader=?,active=1 WHERE id=? AND game_id=?",(mid,customer,trader,int(oid),gid))
+                else:
+                    oid=conn.execute("INSERT INTO offers(game_id,recharge_method_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,price_usd,price_usd_trader,active,sort_order) VALUES(?,?,?,?,?,?,?,?,?,1,0)",(gid,mid,r["supplier_name"],0,0,0,0,customer,trader)).lastrowid
+                    created+=1
+                conn.execute("UPDATE aitoolify_products SET enabled=1,local_game_id=?,local_offer_id=?,local_product_name=?,local_offer_name=?,updated_at=? WHERE supplier_product_id=?",(gid,oid,local_name,r["local_offer_name"] or r["supplier_name"],now_text(),r["supplier_product_id"]))
+                linked+=1
+            conn.execute("UPDATE games SET name=?,category='app',recharge_method='none' WHERE id=?",(local_name,gid))
+    return len([1 for group in groups.values() if any(r["is_unlimited"] or (r["stock"] is not None and int(r["stock"])>0) for r in group)]),created,linked
+
+
+def aitoolify_margin_values():
+    return get_setting("aitoolify_customer_margin", "20"), get_setting("aitoolify_trader_margin", "10")
+
+
+def aitoolify_group_keyboard(offset=0, page_size=8):
+    with db() as conn: rows=conn.execute("SELECT supplier_name,local_product_name,enabled FROM aitoolify_products ORDER BY supplier_name").fetchall()
+    groups={}
+    for r in rows: groups.setdefault(aitoolify_group_key(r["supplier_name"]),[]).append(r)
+    items=sorted(groups.items(),key=lambda x:(x[1][0]["local_product_name"] or x[1][0]["supplier_name"]).casefold())
+    kb=[]
+    for key,members in items[offset:offset+page_size]:
+        label=members[0]["local_product_name"] or members[0]["supplier_name"].split(" ",1)[0]
+        kb.append([InlineKeyboardButton(f"📱 {label[:28]} · {len(members)} عرض",callback_data=f"aito:group:{key}")])
+    nav=[]
+    if offset: nav.append(InlineKeyboardButton("⬅️ السابق",callback_data=f"aito:groups:{max(0,offset-page_size)}"))
+    if offset+page_size<len(items): nav.append(InlineKeyboardButton("التالي ➡️",callback_data=f"aito:groups:{offset+page_size}"))
+    if nav: kb.append(nav)
+    kb.append([InlineKeyboardButton("🔙 إدارة AIToolify",callback_data="aito:home")])
+    return InlineKeyboardMarkup(kb),len(items)
+
+
+async def aitoolify_submit_local_order(local_order_id, user_data, application=None):
+    """Submit once with a persisted idempotency key; never blindly retry uncertain POSTs."""
+    with db() as conn:
+        row=conn.execute("""SELECT s.*,p.requires_email,p.requires_account FROM aitoolify_supplier_orders s
+            JOIN aitoolify_products p ON p.supplier_product_id=s.supplier_product_id WHERE s.local_order_id=?""",(int(local_order_id),)).fetchone()
+    if not row: return None
+    quantity=max(1,min(1000,int(row["quantity"] or 1)))
+    payload={"product_id":int(row["supplier_product_id"]),"quantity":quantity,"idempotency_key":row["idempotency_key"]}
+    if row["requires_email"]:
+        email=str(user_data.get("aitoolify_customer_email") or "").strip()
+        emails=[x.strip() for x in str(user_data.get("aitoolify_customer_email") or "").split(",") if x.strip()]
+        if len(emails)!=quantity or any("@" not in x for x in emails): raise RuntimeError("عدد عناوين البريد لا يطابق الكمية المطلوبة.")
+        payload["customer_email"]=", ".join(emails)
+    if row["requires_account"]:
+        accounts=user_data.get("aitoolify_customer_account") or []
+        if isinstance(accounts,str): accounts=[x.strip() for x in accounts.splitlines() if x.strip()]
+        if len(accounts)!=quantity: raise RuntimeError("عدد بيانات الحسابات لا يطابق الكمية المطلوبة.")
+        payload["customer_accounts"]=accounts
+    with db() as conn:
+        conn.execute("UPDATE aitoolify_supplier_orders SET status='submitting',updated_at=? WHERE local_order_id=? AND status='prepared'",(now_text(),int(local_order_id)))
+    try:
+        status,data=await asyncio.to_thread(aitoolify_api_request,"POST","/order",payload,row["idempotency_key"])
+    except Exception as exc:
+        with db() as conn: conn.execute("UPDATE aitoolify_supplier_orders SET status='uncertain',last_error=?,updated_at=? WHERE local_order_id=?",(str(exc)[:300],now_text(),int(local_order_id)))
+        raise RuntimeError("حالة إرسال المورد غير مؤكدة؛ لم تتم إعادة POST لتجنب تكرار الشراء.") from None
+    if status >= 400:
+        with db() as conn: conn.execute("UPDATE aitoolify_supplier_orders SET status='failed',supplier_status=?,last_error=?,updated_at=? WHERE local_order_id=?",(f"http_{status}",str(data.get("error") or data.get("message") or "HTTP error")[:300],now_text(),int(local_order_id)))
+        raise RuntimeError("رفض المورد الطلب (HTTP %s): %s"%(status,str(data.get("error") or data.get("message") or "غير معروف")[:250]))
+    if not isinstance(data,dict) or not data.get("success"):
+        with db() as conn: conn.execute("UPDATE aitoolify_supplier_orders SET status='uncertain',last_error='HTTP 200 without success confirmation',updated_at=? WHERE local_order_id=?",(now_text(),int(local_order_id)))
+        raise RuntimeError("رد المورد غير حاسم؛ تم تعليق الطلب للمراجعة دون إعادة الإرسال.")
+    ref=str(data.get("order_ref") or "")
+    supplier_status=str(data.get("status") or "pending").lower()
+    state=supplier_status if supplier_status in ("completed","cancelled","canceled","failed","pending","processing") else "pending"
+    if not ref and state not in ("completed","cancelled","canceled","failed"):
+        with db() as conn: conn.execute("UPDATE aitoolify_supplier_orders SET status='uncertain',supplier_status=?,last_error='Supplier response did not include order_ref',updated_at=? WHERE local_order_id=?",(state,now_text(),int(local_order_id)))
+        raise RuntimeError("رد المورد لا يحتوي order_ref؛ تم تعليق الطلب للمراجعة دون إعادة الشراء.")
+    with db() as conn: conn.execute("UPDATE aitoolify_supplier_orders SET supplier_order_ref=?,status=?,supplier_status=?,last_error='',updated_at=? WHERE local_order_id=?",(ref,state,state,now_text(),int(local_order_id)))
+    delivered=data.get("delivered")
+    if state=="completed" and delivered:
+        await aitoolify_deliver_result(local_order_id, delivered, application)
+    return {"status":state,"order_ref":ref,"delivered":delivered}
+
+
+async def aitoolify_deliver_result(local_order_id, delivered, application):
+    with db() as conn:
+        row=conn.execute("SELECT s.delivery_sent,o.user_id FROM aitoolify_supplier_orders s JOIN orders o ON o.id=s.local_order_id WHERE s.local_order_id=?",(int(local_order_id),)).fetchone()
+        if not row or int(row["delivery_sent"] or 0): return False
+        # Claim before sending to avoid duplicate deliveries if two sync workers overlap.
+        cur=conn.execute("UPDATE aitoolify_supplier_orders SET delivery_sent=1,updated_at=? WHERE local_order_id=? AND delivery_sent=0",(now_text(),int(local_order_id)))
+        if cur.rowcount!=1: return False
+        user_id=int(row["user_id"])
+    values=delivered if isinstance(delivered,list) else [str(delivered)]
+    message="✅ تم تجهيز طلبك من المورد.\n\n"+"\n\n".join(str(x) for x in values)
+    try:
+        bot=application.bot if application is not None else None
+        if bot: await bot.send_message(chat_id=user_id,text=message)
+        else: return False
+    except Exception:
+        with db() as conn: conn.execute("UPDATE aitoolify_supplier_orders SET delivery_sent=0 WHERE local_order_id=?",(int(local_order_id),))
+        logger.exception("AIToolify delivery message failed for local order %s",local_order_id)
+        return False
+    return True
+
+
+async def aitoolify_apply_status(local_order_id, status, delivered=None, application=None):
+    state=str(status or "pending").lower()
+    if state in ("complete","success","successful","done"): state="completed"
+    if state in ("cancelled","canceled","failed","failure","rejected"): state="cancelled"
+    if state not in ("completed","cancelled"): return
+    if state=="completed":
+        await toplex_apply_local_status(local_order_id,"completed",application)
+        if delivered is not None: await aitoolify_deliver_result(local_order_id,delivered,application)
+    else:
+        await toplex_apply_local_status(local_order_id,"cancelled",application)
+
+
+async def aitoolify_status_sync_loop(application):
+    while True:
+        try:
+            with db() as conn:
+                rows=conn.execute("""SELECT s.local_order_id,s.supplier_order_ref,s.status FROM aitoolify_supplier_orders s
+                    JOIN orders o ON o.id=s.local_order_id
+                    WHERE s.supplier_order_ref<>'' AND
+                    (o.status NOT IN ('completed','rejected') OR (s.status='completed' AND s.delivery_sent=0))
+                    AND s.status IN ('pending','processing','completed') ORDER BY s.id LIMIT 50""").fetchall()
+            for row in rows:
+                try:
+                    status,data=await asyncio.to_thread(aitoolify_api_request,"GET","/order/"+quote(str(row["supplier_order_ref"]),safe=""))
+                    if status!=200 or not isinstance(data,dict) or not data.get("success"): continue
+                    order=data.get("order",data)
+                    state=str(order.get("status") or row["status"]).lower()
+                    with db() as conn: conn.execute("UPDATE aitoolify_supplier_orders SET status=?,supplier_status=?,updated_at=? WHERE local_order_id=?",(state,state,now_text(),int(row["local_order_id"])))
+                    await aitoolify_apply_status(int(row["local_order_id"]),state,order.get("delivered"),application)
+                except Exception: logger.exception("AIToolify status refresh failed for local order %s",row["local_order_id"])
+        except Exception: logger.exception("AIToolify status sync loop failed")
+        await asyncio.sleep(75)
+
+
+async def aitoolify_admin_command(update, context):
+    if not is_admin(update.effective_user.id): return
+    await update.effective_message.reply_text("🔌 إدارة AIToolify",reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 جلب / تحديث كل المنتجات",callback_data="aito:sync")],
+        [InlineKeyboardButton("📱 التطبيقات والعروض",callback_data="aito:groups:0")],
+        [InlineKeyboardButton("📥 استيراد كل المنتجات المتاحة",callback_data="aito:importall")],
+        [InlineKeyboardButton("💰 تعديل نسب الربح",callback_data="aito:margins")],
+        [InlineKeyboardButton("📊 رصيد المورد",callback_data="aito:balance")],
+    ]))
 
 
 # ===== TopLexCard supplier integration (isolated tables; legacy store data is untouched) =====
@@ -4344,6 +4616,10 @@ async def _begin_cart_timer(context, user_id):
 
 async def _cart_add(query, context, game_id, offer_id, platform, price_mode="choose"):
     game, offer, kind = _cart_method_info(game_id, offer_id)
+    with db() as conn:
+        aito_cart_product = conn.execute("SELECT supplier_product_id FROM aitoolify_products WHERE local_offer_id=? AND enabled=1 LIMIT 1",(offer_id,)).fetchone()
+    if aito_cart_product:
+        await query.answer("عروض AIToolify تُطلب مباشرةً، وليس عبر السلة حالياً.",show_alert=True); return
     if not game or not offer:
         await query.answer("العرض غير متوفر.", show_alert=True); return
     if platform == "android" and not int(offer["android_active"] or 0):
@@ -4469,6 +4745,15 @@ async def select_payment(
 
     with db() as conn:
         supplier_product = conn.execute("SELECT * FROM toplex_products WHERE local_offer_id=? AND enabled=1 LIMIT 1", (offer_id,)).fetchone()
+        aitoolify_product = conn.execute("SELECT * FROM aitoolify_products WHERE local_offer_id=? AND enabled=1 LIMIT 1",(offer_id,)).fetchone()
+    if aitoolify_product and not (aitoolify_product["is_unlimited"] or (aitoolify_product["stock"] is not None and int(aitoolify_product["stock"])>0)):
+        await edit_query_message(query,"❌ هذا العرض غير متوفر حالياً لدى المورد بسبب نفاد المخزون.")
+        return
+    if aitoolify_product and context.user_data.get("aitoolify_quantity_for") != int(aitoolify_product["supplier_product_id"]):
+        context.user_data["awaiting_aitoolify_quantity"]={"game_id":int(game_id),"offer_id":int(offer_id),"method":method,"max_stock":None if aitoolify_product["is_unlimited"] else int(aitoolify_product["stock"] or 0)}
+        stock_note="المخزون غير محدود" if aitoolify_product["is_unlimited"] else f"المخزون المتاح: {int(aitoolify_product['stock'] or 0)}"
+        await edit_query_message(query,f"📦 أرسل الكمية المطلوبة من 1 إلى 1000.\n{stock_note}\nللإلغاء أرسل /cancel")
+        return
     quote_data = context.user_data.get("toplex_quote_for_order") or {}
     if supplier_product and supplier_product["pricing_type"] == "quote":
         if quote_data.get("external_id") != supplier_product["external_id"]:
@@ -4604,6 +4889,11 @@ async def select_payment(
             floor_value = int(floor_da.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
             price = max(int(price), floor_value)
 
+    if aitoolify_product:
+        aitoolify_qty=max(1,min(1000,int(context.user_data.get("aitoolify_quantity",1)))) if context.user_data.get("aitoolify_quantity_for")==int(aitoolify_product["supplier_product_id"]) else 1
+        price=round(float(price)*aitoolify_qty,2) if currency=="USD" else int(Decimal(str(price*aitoolify_qty)).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+    else:
+        aitoolify_qty=1
     if method in ("balance", "balance_usd", "trader_wallet"):
         wallet_col = "balance_usd" if currency == "USD" else "balance"
         with db() as conn:
@@ -4632,6 +4922,7 @@ async def select_payment(
         "wallet_currency": currency if method in ("balance", "balance_usd", "trader_wallet") else "DA",
         "platform": context.user_data.get("selected_platform", ""),
         "supplier_quantity": int((context.user_data.get("_toplex_quote_used") or {}).get("quantity", 1)),
+        "aitoolify_quantity": int(aitoolify_qty),
         "supplier_quote_price": float((context.user_data.get("_toplex_quote_used") or {}).get("total_price", 0)),
         "qr_card_id": int(offer["qr_card_id"]) if "qr_card_id" in offer.keys() and offer["qr_card_id"] is not None else None,
         "qr_purchase_key": secrets.token_urlsafe(18) if "qr_card_id" in offer.keys() and offer["qr_card_id"] is not None else "",
@@ -4668,7 +4959,15 @@ async def select_payment(
     recharge_method = selected_method["method_type"] if selected_method else (game["recharge_method"] if "recharge_method" in game.keys() else "id")
     if supplier_product and supplier_product["pricing_type"] in ("fixed", "quote"):
         recharge_method = "id"
-    if recharge_method == "login":
+    aitoolify_required = aitoolify_product
+    if aitoolify_required and (aitoolify_required["requires_email"] or aitoolify_required["requires_account"]):
+        if aitoolify_required["requires_email"]:
+            context.user_data["aitoolify_collect"]={"kind":"email"}
+            prompt="📧 أرسل البريد الإلكتروني المطلوب للعرض."
+        else:
+            context.user_data["aitoolify_collect"]={"kind":"account"}
+            prompt="🔐 أرسل بيانات الحساب بهذا الشكل في سطر واحد:\nmail | pass | 2fa\nإذا لا يوجد 2FA اكتب - مكانه."
+    elif recharge_method == "login":
         context.user_data["awaiting_login_email"] = True
         prompt = "🔐 أرسل إيميل الحساب المراد شحنه.\nبعدها سيطلب منك كلمة السر.\n\n⚠️ أدخل بيانات الحساب المطلوب شحنه فقط، ولا ترسل بيانات حسابات أخرى."
     elif recharge_method == "none":
@@ -4833,9 +5132,12 @@ async def create_wallet_order(message, context, player_id, user=None):
         conn.execute(f"UPDATE users SET {wallet_col} = {wallet_col} - ?, points = points - ? WHERE user_id = ?", (price, points_used, user.id))
         cursor = conn.execute(
             "INSERT INTO orders (user_id, game_id, offer_id, player_id, payment_method, price, currency, status, created_at, points_used, platform, wallet_charged, supplier_quantity, supplier_quote_price) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, 1, ?, ?)",
-            (user.id, draft["game_id"], draft["offer_id"], player_id, draft.get("method", "رصيد المحفظة"), price, wallet_ccy, now_text(), points_used, draft.get("platform", ""), int(draft.get("supplier_quantity", 1)), float(draft.get("supplier_quote_price", 0))),
+            (user.id, draft["game_id"], draft["offer_id"], player_id, draft.get("method", "رصيد المحفظة"), price, wallet_ccy, now_text(), points_used, draft.get("platform", ""), int(draft.get("aitoolify_quantity", draft.get("supplier_quantity", 1))), float(draft.get("supplier_quote_price", 0))),
         )
         order_id = cursor.lastrowid
+        aitoolify_mapping = conn.execute("SELECT supplier_product_id FROM aitoolify_products WHERE local_offer_id=? AND enabled=1 LIMIT 1", (draft.get("offer_id"),)).fetchone()
+        if aitoolify_mapping:
+            conn.execute("INSERT INTO aitoolify_supplier_orders(local_order_id,supplier_product_id,quantity,idempotency_key,status,created_at,updated_at) VALUES(?,?,?,?,'prepared',?,?)", (order_id,int(aitoolify_mapping["supplier_product_id"]),max(1,int(draft.get("aitoolify_quantity",1))),"SERADJ-"+secrets.token_urlsafe(24),now_text(),now_text()))
         if draft.get("cart_mode"):
             for item in draft.get("cart_items", []):
                 _, cart_offer, _ = _cart_method_info(draft["game_id"], item["offer_id"])
@@ -4847,6 +5149,31 @@ async def create_wallet_order(message, context, player_id, user=None):
         [InlineKeyboardButton("❌ رفض الطلب", callback_data=f"status:{order_id}:rejected")],
     ])
     await dispatch_order_to_group(context, order_id, user, draft, player_id, draft.get("method", "رصيد المحفظة"), price, points_used)
+
+    aitoolify_notice = ""
+    with db() as conn:
+        aitoolify_mapping = conn.execute("SELECT supplier_product_id FROM aitoolify_supplier_orders WHERE local_order_id=?",(order_id,)).fetchone()
+    if aitoolify_mapping:
+        try:
+            result = await aitoolify_submit_local_order(order_id, context.user_data, context.application)
+            state = (result or {}).get("status", "pending")
+            if state in ("completed", "cancelled", "canceled", "failed"):
+                await aitoolify_apply_status(order_id,state,(result or {}).get("delivered"),context.application)
+            aitoolify_notice = "\n🔌 تم إرسال الطلب إلى AIToolify. الحالة: " + str(state)
+            if ADMIN_ID:
+                await context.bot.send_message(chat_id=ADMIN_ID,text=f"🔌 AIToolify — الطلب المحلي #{order_id}\nالمنتج: {aitoolify_mapping['supplier_product_id']}\nالحالة: {state}\nالمرجع: {(result or {}).get('order_ref','غير متوفر')}")
+        except Exception as exc:
+            with db() as conn:
+                supplier_state_row=conn.execute("SELECT status FROM aitoolify_supplier_orders WHERE local_order_id=?",(order_id,)).fetchone()
+            if supplier_state_row and supplier_state_row["status"]=="failed":
+                await aitoolify_apply_status(order_id,"failed",None,context.application)
+                aitoolify_notice = "\n🚫 رفض المورد الطلب ولم يخصم منه شيئاً؛ تمت إعادة رصيد المحفظة المحلية."
+            else:
+                aitoolify_notice = "\n⚠️ لم نتمكن من تأكيد حالة المورد. لا تعاود الطلب؛ تم حفظ الحالة للمراجعة والمزامنة."
+            logger.warning("AIToolify submit outcome for local order %s: %s",order_id,str(exc)[:250])
+            if ADMIN_ID:
+                try: await context.bot.send_message(chat_id=ADMIN_ID,text=f"⚠️ AIToolify يحتاج مراجعة للطلب المحلي #{order_id}. افحص سجل المورد قبل أي إعادة محاولة.")
+                except Exception: pass
 
     # Paid TopLexCard-mapped wallet orders are submitted immediately after the
     # wallet debit and local order commit. Supplier submission uses a stable
@@ -4905,6 +5232,12 @@ async def create_wallet_order(message, context, player_id, user=None):
     context.user_data.pop("awaiting_login_email", None)
     context.user_data.pop("awaiting_login_password", None)
     context.user_data.pop("pending_login_email", None)
+    context.user_data.pop("aitoolify_customer_email", None)
+    context.user_data.pop("aitoolify_customer_account", None)
+    context.user_data.pop("aitoolify_collect", None)
+    context.user_data.pop("aitoolify_quantity", None)
+    context.user_data.pop("aitoolify_quantity_for", None)
+    context.user_data.pop("awaiting_aitoolify_quantity", None)
     context.user_data.pop("awaiting_payment_receipt", None)
     context.user_data.pop("cart_checkout_active", None)
     context.user_data.pop("cart_checkout_token", None)
@@ -4912,7 +5245,7 @@ async def create_wallet_order(message, context, player_id, user=None):
     if task and not task.done(): task.cancel()
     if draft.get("cart_mode"):
         context.user_data.pop("cart", None)
-    await message.reply_text(f"✅ تم تسجيل طلبك #{order_id}.\n💰 المبلغ المخصوم: {price} {wallet_ccy}\n🎁 النقاط المستخدمة: {points_used}{supplier_notice}\nسيتم إعلامك عند تحديث الحالة.", reply_markup=main_keyboard(user.id))
+    await message.reply_text(f"✅ تم تسجيل طلبك #{order_id}.\n💰 المبلغ المخصوم: {price} {wallet_ccy}\n🎁 النقاط المستخدمة: {points_used}{supplier_notice}{aitoolify_notice}\nسيتم إعلامك عند تحديث الحالة.", reply_markup=main_keyboard(user.id))
 
 
 async def create_credit_order(message, context, player_id, user=None):
@@ -6284,6 +6617,93 @@ async def callback_handler(update, context):
     # Default for ordinary section/navigation callbacks; set True only when
     # a group/admin terminal order action is normalized to status:... below.
     group_order_terminal_action = False
+
+    if data.startswith("aito:"):
+        if not is_admin(user_id): await query.answer("هذا القسم خاص بالإدارة.",show_alert=True); return
+        parts=data.split(":"); action=parts[1] if len(parts)>1 else "home"
+        if action=="home":
+            await query.answer(); await edit_query_message(query,"🔌 إدارة AIToolify",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 جلب / تحديث الكتالوج",callback_data="aito:sync")],[InlineKeyboardButton("📱 التطبيقات والعروض",callback_data="aito:groups:0")],[InlineKeyboardButton("📥 استيراد كل المنتجات المتاحة",callback_data="aito:importall")],[InlineKeyboardButton("💰 نسب الربح",callback_data="aito:margins")],[InlineKeyboardButton("📊 رصيد المورد",callback_data="aito:balance")]])); return
+        if action=="sync":
+            await query.answer("جارٍ تحديث المنتجات…")
+            try:
+                count=await aitoolify_sync_catalog()
+                await edit_query_message(query,f"✅ تم تحديث كتالوج AIToolify.\nالمنتجات المستوردة من المورد: {count}\nلم يتم شراء أي منتج أو تفعيله تلقائياً.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("عرض التطبيقات",callback_data="aito:groups:0")],[InlineKeyboardButton("رجوع",callback_data="aito:home")]]))
+            except Exception as exc: await edit_query_message(query,"❌ فشل تحديث الكتالوج:\n"+str(exc)[:700],reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع",callback_data="aito:home")]]))
+            return
+        if action=="importall":
+            await query.answer("جارٍ استيراد المنتجات المتاحة…")
+            try:
+                group_count,created,linked=aitoolify_import_all_products()
+                await edit_query_message(query,f"✅ اكتمل استيراد كتالوج AIToolify.\nالتطبيقات/المجموعات: {group_count}\nالعروض الجديدة: {created}\nالعروض المرتبطة أو المحدّثة: {linked}\nالعروض غير المتاحة بالمخزون لم تُفعّل.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("إدارة التطبيقات",callback_data="aito:groups:0")],[InlineKeyboardButton("رجوع",callback_data="aito:home")]]))
+            except Exception as exc: await edit_query_message(query,"❌ تعذر الاستيراد: "+str(exc)[:600],reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع",callback_data="aito:home")]]))
+            return
+        if action=="groups":
+            offset=max(0,int(parts[2])) if len(parts)>2 else 0; kb,total=aitoolify_group_keyboard(offset)
+            await query.answer(); await edit_query_message(query,f"📱 التطبيقات المجمّعة — {total} مجموعة\nاختر تطبيقاً لمراجعة عروضه واستيرادها:",reply_markup=kb); return
+        if action=="group" and len(parts)>=3:
+            key=":".join(parts[2:]); members=aitoolify_group_products(key)
+            if not members: await query.answer("المجموعة غير موجودة",show_alert=True); return
+            label=next((r["local_product_name"] for r in members if r["local_product_name"]),members[0]["supplier_name"].split(" ",1)[0])
+            lines=[f"📱 {label}",""]
+            kb=[[InlineKeyboardButton("📥 استيراد / تحديث عروض التطبيق",callback_data=f"aito:import:{key}")],[InlineKeyboardButton("✏️ تعديل اسم التطبيق",callback_data=f"aito:renameapp:{key}")]]
+            for r in members[:18]:
+                stock="غير محدود" if r["is_unlimited"] else ("المخزون: %s"%r["stock"] if r["stock"] is not None else "المخزون غير محدد")
+                lines.append(f"• {r['local_offer_name'] or r['supplier_name']} — {float(r['supplier_price'] or 0):.2f}$ | {stock} | {'مربوط' if r['local_offer_id'] else 'غير مستورد'}")
+                kb.append([InlineKeyboardButton("✏️ "+str(r["local_offer_name"] or r["supplier_name"])[:38],callback_data=f"aito:renameoffer:{r['supplier_product_id']}")])
+                kb.append([InlineKeyboardButton("💰 سعر الزبون USD",callback_data=f"aito:price:{r['supplier_product_id']}"),InlineKeyboardButton("🤝 سعر التاجر USD",callback_data=f"aito:traderprice:{r['supplier_product_id']}")])
+                kb.append([InlineKeyboardButton(("⏸️ تعطيل" if r["enabled"] else "▶️ تفعيل")+f" #{r['supplier_product_id']}",callback_data=f"aito:toggle:{r['supplier_product_id']}")])
+            kb.append([InlineKeyboardButton("رجوع",callback_data="aito:groups:0")])
+            await query.answer(); await edit_query_message(query,"\n".join(lines)[:3800],reply_markup=InlineKeyboardMarkup(kb)); return
+        if action=="import" and len(parts)>=3:
+            key=":".join(parts[2:]); members=aitoolify_group_products(key)
+            eligible=[r for r in members if r["is_unlimited"] or (r["stock"] is not None and int(r["stock"])>0)]
+            if not eligible: await query.answer("لا توجد عروض متاحة بالمخزون الحالي.",show_alert=True); return
+            existing=next((r["local_game_id"] for r in members if r["local_game_id"]),None)
+            local_name=next((str(r["local_product_name"] or "").strip() for r in members if str(r["local_product_name"] or "").strip()),members[0]["supplier_name"].split(" ",1)[0])
+            created=0
+            with db() as conn:
+                gid=int(existing) if existing else conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(local_name,"📱",1,"Imported from AIToolify","","none","none","app")).lastrowid
+                method=conn.execute("SELECT id FROM recharge_methods WHERE game_id=? AND active=1 ORDER BY id LIMIT 1",(gid,)).fetchone()
+                mid=int(method["id"]) if method else conn.execute("INSERT INTO recharge_methods(game_id,title,method_type,prompt,active) VALUES(?,?,?,?,1)",(gid,"بدون بيانات إضافية","none","",)).lastrowid
+                for r in eligible:
+                    customer=float(r["price_override_usd"]) if r["price_override_usd"] is not None else float(r["supplier_price"] or 0)*(1+float(get_setting("aitoolify_customer_margin","20"))/100)
+                    trader=float(r["trader_price_override_usd"]) if r["trader_price_override_usd"] is not None else float(r["supplier_price"] or 0)*(1+float(get_setting("aitoolify_trader_margin","10"))/100)
+                    oid=r["local_offer_id"]
+                    if oid:
+                        conn.execute("UPDATE offers SET recharge_method_id=?,price_usd=?,price_usd_trader=?,active=1 WHERE id=? AND game_id=?",(mid,customer,trader,int(oid),gid))
+                    else:
+                        oid=conn.execute("INSERT INTO offers(game_id,recharge_method_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,price_usd,price_usd_trader,active,sort_order) VALUES(?,?,?,?,?,?,?,?,?,1,0)",(gid,mid,r["supplier_name"],0,0,0,0,customer,trader)).lastrowid; created+=1
+                    conn.execute("UPDATE aitoolify_products SET enabled=1,local_game_id=?,local_offer_id=?,local_product_name=?,local_offer_name=?,updated_at=? WHERE supplier_product_id=?",(gid,oid,local_name,r["local_offer_name"] or r["supplier_name"],now_text(),r["supplier_product_id"]))
+                conn.execute("UPDATE games SET name=?,category='app',recharge_method='none' WHERE id=?",(local_name,gid))
+            await query.answer("تم الاستيراد",show_alert=True); await edit_query_message(query,f"✅ تم استيراد تطبيق {local_name}.\nعروض جديدة: {created}\nالعروض المرتبطة: {len(eligible)}\nهامش الزبون: {get_setting('aitoolify_customer_margin','20')}% | التاجر: {get_setting('aitoolify_trader_margin','10')}%.\n\nالعروض التي تتطلب بريدًا أو بيانات حساب ستطلبها من الزبون قبل الشراء.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("عرض المجموعة",callback_data=f"aito:group:{key}")],[InlineKeyboardButton("التطبيقات",callback_data="aito:groups:0")]])); return
+        if action=="renameapp" and len(parts)>=3:
+            context.user_data["aitoolify_rename_app"]=":".join(parts[2:]); await query.answer(); await query.message.reply_text("أرسل الاسم الجديد للتطبيق. /cancel للإلغاء."); return
+        if action=="renameoffer" and len(parts)==3:
+            context.user_data["aitoolify_rename_offer"]=int(parts[2]); await query.answer(); await query.message.reply_text("أرسل الاسم الجديد للعرض. /cancel للإلغاء."); return
+        if action in ("price","traderprice") and len(parts)==3:
+            context.user_data["aitoolify_price_edit"]={"product_id":int(parts[2]),"field":"price_override_usd" if action=="price" else "trader_price_override_usd"}
+            await query.answer(); await query.message.reply_text("أرسل سعر البيع بالدولار (مثال 3.50). أرسل 0 لإلغاء السعر اليدوي والعودة للهامش التلقائي، أو /cancel."); return
+        if action=="toggle" and len(parts)==3:
+            pid=int(parts[2])
+            with db() as conn:
+                r=conn.execute("SELECT enabled,local_offer_id,stock,is_unlimited FROM aitoolify_products WHERE supplier_product_id=?",(pid,)).fetchone()
+                if r:
+                    new=0 if r["enabled"] else 1
+                    if new and not (r["is_unlimited"] or (r["stock"] is not None and int(r["stock"])>0)):
+                        await query.answer("لا يمكن تفعيل عرض مخزونه صفر أو غير متاح.",show_alert=True); return
+                    conn.execute("UPDATE aitoolify_products SET enabled=?,updated_at=? WHERE supplier_product_id=?",(new,now_text(),pid))
+                    if r["local_offer_id"]: conn.execute("UPDATE offers SET active=? WHERE id=?",(new,r["local_offer_id"]))
+            await query.answer("تم تحديث الحالة",show_alert=True); return
+        if action=="margins":
+            context.user_data["aitoolify_margin_edit"]=True; await query.answer(); await query.message.reply_text(f"نسب الربح الحالية:\nالزبون: {get_setting('aitoolify_customer_margin','20')}%\nالتاجر: {get_setting('aitoolify_trader_margin','10')}%\n\nأرسل النسبتين بهذا الشكل: 20 | 10"); return
+        if action=="balance":
+            await query.answer("جارٍ جلب الرصيد…")
+            try:
+                status,data=await asyncio.to_thread(aitoolify_api_request,"GET","/balance")
+                await edit_query_message(query,"📊 رصيد AIToolify:\n"+json.dumps(data,ensure_ascii=False,indent=2)[:2500] if status==200 else f"تعذر جلب الرصيد (HTTP {status}).",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع",callback_data="aito:home")]]))
+            except Exception as exc: await edit_query_message(query,"❌ "+str(exc)[:500])
+            return
+        await query.answer("عملية غير معروفة",show_alert=True); return
 
     if data.startswith("tplex:"):
         if not is_admin(user_id):
@@ -10976,6 +11396,104 @@ async def text_handler(update, context):
         return
     user_id = update.effective_user.id
     text = (message.text or "").strip()
+    if is_admin(user_id) and context.user_data.get("aitoolify_rename_app"):
+        key=context.user_data.pop("aitoolify_rename_app")
+        if text.lower()=="/cancel": await message.reply_text("تم الإلغاء."); return
+        if not text or len(text)>60: context.user_data["aitoolify_rename_app"]=key; await message.reply_text("الاسم من 1 إلى 60 حرفاً."); return
+        members=aitoolify_group_products(key)
+        with db() as conn:
+            conn.execute("UPDATE aitoolify_products SET local_product_name=? WHERE supplier_product_id IN ("+",".join("?" for _ in members)+")",(text,*[r["supplier_product_id"] for r in members]))
+            gids={int(r["local_game_id"]) for r in members if r["local_game_id"]}
+            for gid in gids: conn.execute("UPDATE games SET name=? WHERE id=?",(text,gid))
+        await message.reply_text("✅ تم تغيير اسم التطبيق."); return
+    if is_admin(user_id) and context.user_data.get("aitoolify_rename_offer"):
+        pid=int(context.user_data.pop("aitoolify_rename_offer"))
+        if text.lower()=="/cancel": await message.reply_text("تم الإلغاء."); return
+        if not text or len(text)>100: context.user_data["aitoolify_rename_offer"]=pid; await message.reply_text("الاسم من 1 إلى 100 حرف."); return
+        with db() as conn:
+            r=conn.execute("SELECT local_offer_id FROM aitoolify_products WHERE supplier_product_id=?",(pid,)).fetchone()
+            if r and r["local_offer_id"]:
+                conn.execute("UPDATE aitoolify_products SET local_offer_name=? WHERE supplier_product_id=?",(text,pid)); conn.execute("UPDATE offers SET name=? WHERE id=?",(text,r["local_offer_id"]))
+        await message.reply_text("✅ تم تغيير اسم العرض."); return
+    pending_qty=context.user_data.get("awaiting_aitoolify_quantity")
+    if pending_qty:
+        if text.lower()=="/cancel": context.user_data.pop("awaiting_aitoolify_quantity",None); context.user_data.pop("aitoolify_quantity",None); await message.reply_text("تم إلغاء اختيار الكمية."); return
+        try:
+            qty=int(text)
+            if not 1<=qty<=1000: raise ValueError()
+            if pending_qty.get("max_stock") is not None and qty>int(pending_qty["max_stock"]): raise ValueError()
+        except Exception:
+            maximum=pending_qty.get("max_stock") or 1000
+            await message.reply_text(f"❌ الكمية غير صالحة. أرسل رقماً من 1 إلى {min(1000,int(maximum))}."); return
+        context.user_data.pop("awaiting_aitoolify_quantity",None)
+        context.user_data["aitoolify_quantity"]=qty
+        with db() as conn:
+            product_ref=conn.execute("SELECT supplier_product_id FROM aitoolify_products WHERE local_offer_id=? AND enabled=1 LIMIT 1",(pending_qty["offer_id"],)).fetchone()
+        context.user_data["aitoolify_quantity_for"]=int(product_ref["supplier_product_id"]) if product_ref else None
+        fake_query=_PrivateStartCallbackQuery(message,update.effective_user,f"pay:{pending_qty['game_id']}:{pending_qty['offer_id']}:{pending_qty['method']}")
+        await select_payment(fake_query,context,pending_qty["game_id"],pending_qty["offer_id"],pending_qty["method"])
+        return
+    if is_admin(user_id) and context.user_data.get("aitoolify_price_edit"):
+        state=context.user_data.pop("aitoolify_price_edit")
+        if text.lower()=="/cancel": await message.reply_text("تم الإلغاء."); return
+        try:
+            value=Decimal(text.replace(",","."))
+            if not value.is_finite() or value<0 or value>Decimal("1000000"): raise ValueError()
+        except Exception:
+            context.user_data["aitoolify_price_edit"]=state; await message.reply_text("أرسل مبلغ USD صحيحاً، مثال 3.50، أو /cancel."); return
+        field=state["field"]; stored=None if value==0 else float(value)
+        with db() as conn:
+            product=conn.execute("SELECT local_offer_id FROM aitoolify_products WHERE supplier_product_id=?",(state["product_id"],)).fetchone()
+            conn.execute(f"UPDATE aitoolify_products SET {field}=? WHERE supplier_product_id=?",(stored,state["product_id"]))
+            if product and product["local_offer_id"]:
+                offer_col="price_usd" if field=="price_override_usd" else "price_usd_trader"
+                if stored is None:
+                    supplier=conn.execute("SELECT supplier_price FROM aitoolify_products WHERE supplier_product_id=?",(state["product_id"],)).fetchone()[0]
+                    margin=float(get_setting("aitoolify_customer_margin" if field=="price_override_usd" else "aitoolify_trader_margin","20" if field=="price_override_usd" else "10"))
+                    stored=float(supplier or 0)*(1+margin/100)
+                conn.execute(f"UPDATE offers SET {offer_col}=? WHERE id=?",(stored,product["local_offer_id"]))
+        await message.reply_text("✅ تم تحديث سعر العرض بالدولار. السعر المحلي بالدينار سيُحسب بسعر صرف المتجر."); return
+    if is_admin(user_id) and context.user_data.get("aitoolify_margin_edit"):
+        if text.lower()=="/cancel": context.user_data.pop("aitoolify_margin_edit",None); await message.reply_text("تم الإلغاء."); return
+        try:
+            a,b=[Decimal(x.strip().replace(",",".")) for x in text.split("|")]
+            if any(not x.is_finite() or x<0 or x>500 for x in (a,b)): raise ValueError()
+        except Exception: await message.reply_text("أرسل نسبتين صحيحتين مثل: 20 | 10"); return
+        set_setting("aitoolify_customer_margin",str(a)); set_setting("aitoolify_trader_margin",str(b)); context.user_data.pop("aitoolify_margin_edit",None)
+        await message.reply_text("✅ تم حفظ هامش الزبون والتاجر. سيُطبّق على العروض عند تحديث/استيراد الكتالوج."); return
+    pending_ai=context.user_data.get("aitoolify_collect")
+    if pending_ai:
+        if text.lower()=="/cancel": context.user_data.pop("aitoolify_collect",None); context.user_data.pop("order_draft",None); await message.reply_text("تم إلغاء الطلب."); return
+        if pending_ai.get("kind")=="email":
+            emails=[x.strip() for x in text.split(",") if x.strip()]
+            expected=max(1,int((context.user_data.get("order_draft") or {}).get("aitoolify_quantity",1)))
+            if len(emails)!=expected or any("@" not in e or len(e)>254 for e in emails): await message.reply_text(f"أرسل {expected} بريدًا صحيحًا، مفصولة بفواصل."); return
+            context.user_data["aitoolify_customer_email"]=emails[0]
+            draft=context.user_data.get("order_draft") or {}
+            with db() as conn:
+                req=conn.execute("SELECT requires_account FROM aitoolify_products WHERE local_offer_id=? AND enabled=1 LIMIT 1",(draft.get("offer_id"),)).fetchone()
+            if req and req["requires_account"]:
+                context.user_data["aitoolify_collect"]={"kind":"account"}
+                expected=max(1,int((context.user_data.get("order_draft") or {}).get("aitoolify_quantity",1)))
+                await message.reply_text(f"🔐 أرسل {expected} سطر/أسطر، كل حساب في سطر مستقل، بهذا الشكل:\nmail | pass | 2fa\nإذا لا يوجد 2FA اكتب - مكانه.")
+                return
+        else:
+            lines=[x.strip() for x in text.splitlines() if x.strip()]
+            expected=max(1,int((context.user_data.get("order_draft") or {}).get("aitoolify_quantity",1)))
+            if len(lines)!=expected: await message.reply_text(f"أرسل {expected} سطر/أسطر بالضبط، سطر لكل حساب."); return
+            accounts=[]
+            for line in lines:
+                parts=[x.strip() for x in line.split("|")]
+                if len(parts)!=3 or not parts[0] or not parts[1] or not parts[2]: await message.reply_text("الصيغة المطلوبة لكل سطر:\nmail | pass | 2fa\nإذا لم يكن لديك 2FA اكتب - في الخانة الأخيرة."); return
+                if parts[2]=="-": parts[2]=""
+                accounts.append(" | ".join(parts))
+            context.user_data["aitoolify_customer_account"]=accounts
+        context.user_data.pop("aitoolify_collect",None)
+        draft=context.user_data.get("order_draft")
+        if not draft: await message.reply_text("انتهت جلسة الطلب. ابدأ من جديد."); return
+        await message.reply_text("✅ تم استلام البيانات المطلوبة. جارٍ تنفيذ الطلب من المحفظة…")
+        await create_wallet_order(message,context,"",user=update.effective_user)
+        return
     if is_admin(user_id) and context.user_data.get("toplex_rename_app"):
         group_key = context.user_data.pop("toplex_rename_app")
         if text.lower() == "/cancel":
@@ -13577,6 +14095,7 @@ def main():
     # إنشاء قاعدة البيانات وتجهيزها
     init_db()
     init_toplex_tables()
+    init_aitoolify_tables()
 
     # إنشاء التطبيق
     # Give Telegram API requests more time and keep retrying during temporary
@@ -13615,6 +14134,7 @@ def main():
     app.add_handler(CommandHandler("ids", ids_command))
     app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CommandHandler("toplex", toplex_admin_command))
+    app.add_handler(CommandHandler("aitoolify", aitoolify_admin_command))
     app.add_handler(CommandHandler("tplexmargin", toplex_margin_command))
     app.add_handler(CommandHandler("tplexcheck", toplex_check_command))
     app.add_handler(CommandHandler("ordergames", order_games_command))
