@@ -2785,6 +2785,14 @@ def init_db():
         scheduled_columns = {row[1] for row in conn.execute("PRAGMA table_info(scheduled_broadcasts)").fetchall()}
         if "entities_json" not in scheduled_columns:
             conn.execute("ALTER TABLE scheduled_broadcasts ADD COLUMN entities_json TEXT NOT NULL DEFAULT '[]'")
+        # Keep Telegram message IDs for the latest admin broadcast so it can be deleted from subscribers.
+        conn.execute("""CREATE TABLE IF NOT EXISTS broadcast_batches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL DEFAULT '', deleted_at TEXT DEFAULT ''
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS broadcast_message_ids (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL, UNIQUE(batch_id, chat_id, message_id)
+        )""")
         conn.execute("""CREATE TABLE IF NOT EXISTS feedback_comments (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
@@ -10223,8 +10231,14 @@ async def callback_handler(update, context):
                 button = InlineKeyboardButton(b["text"], url=f"https://t.me/{bot_username}?start={start_payload}")
             keyboard_rows.append([button])
         keyboard = InlineKeyboardMarkup(keyboard_rows) if keyboard_rows else None
+        broadcast_batch_id = None
+        if recipients:
+            with db() as conn:
+                cur = conn.execute("INSERT INTO broadcast_batches(created_at) VALUES(?)", (now_text(),))
+                broadcast_batch_id = cur.lastrowid
         for recipient in recipients:
             try:
+                delivered_messages = []
                 kwargs = {}
                 if raw_entities:
                     kwargs["entities"] = [
@@ -10235,18 +10249,33 @@ async def callback_handler(update, context):
                 if broadcast_photo:
                     caption_text = prefix + broadcast_text
                     if len(caption_text) <= 1024:
-                        await context.bot.send_photo(chat_id=recipient, photo=broadcast_photo,
-                            caption=caption_text, reply_markup=keyboard)
+                        delivered_messages.append(await context.bot.send_photo(chat_id=recipient, photo=broadcast_photo,
+                            caption=caption_text, reply_markup=keyboard))
                     else:
-                        await context.bot.send_photo(chat_id=recipient, photo=broadcast_photo)
-                        await context.bot.send_message(chat_id=recipient, text=caption_text,
-                            reply_markup=keyboard, **kwargs)
+                        delivered_messages.append(await context.bot.send_photo(chat_id=recipient, photo=broadcast_photo))
+                        delivered_messages.append(await context.bot.send_message(chat_id=recipient, text=caption_text,
+                            reply_markup=keyboard, **kwargs))
                 else:
-                    await context.bot.send_message(chat_id=recipient, text=prefix + broadcast_text,
-                        reply_markup=keyboard, **kwargs)
+                    delivered_messages.append(await context.bot.send_message(chat_id=recipient, text=prefix + broadcast_text,
+                        reply_markup=keyboard, **kwargs))
+                if broadcast_batch_id is not None and delivered_messages:
+                    with db() as conn:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO broadcast_message_ids(batch_id,chat_id,message_id) VALUES(?,?,?)",
+                            [(broadcast_batch_id, recipient, int(msg.message_id)) for msg in delivered_messages]
+                        )
                 sent += 1
             except Exception as exc:
                 failed += 1
+                if broadcast_batch_id is not None and 'delivered_messages' in locals() and delivered_messages:
+                    try:
+                        with db() as conn:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO broadcast_message_ids(batch_id,chat_id,message_id) VALUES(?,?,?)",
+                                [(broadcast_batch_id, recipient, int(msg.message_id)) for msg in delivered_messages]
+                            )
+                    except Exception:
+                        logger.exception("Could not persist partial broadcast message IDs for %s", recipient)
                 if isinstance(exc, Forbidden):
                     reason = "البوت محظور أو لا يستطيع مراسلة المستخدم"
                 elif isinstance(exc, RetryAfter):
@@ -10295,8 +10324,36 @@ async def callback_handler(update, context):
             )
             if len(failure_details) > 15:
                 summary += f"\n... وهناك {len(failure_details) - 15} حالات أخرى. راجع سجلات FadeHost للتفاصيل."
-        await edit_query_message(query, 
+        summary_buttons = []
+        if sent and broadcast_batch_id is not None:
+            summary_buttons.append([InlineKeyboardButton("🗑 حذف آخر إشعار من المشتركين", callback_data="broadcast_delete_last")])
+        summary_buttons.append([InlineKeyboardButton("🔙 لوحة الإدارة", callback_data="adm_home")])
+        await edit_query_message(query,
             summary,
+            reply_markup=InlineKeyboardMarkup(summary_buttons)
+        )
+        return
+
+    elif data == "broadcast_delete_last":
+        if not is_admin(user_id):
+            await query.answer("غير مسموح", show_alert=True); return
+        with db() as conn:
+            batch = conn.execute("SELECT b.id FROM broadcast_batches b WHERE b.deleted_at='' AND EXISTS (SELECT 1 FROM broadcast_message_ids m WHERE m.batch_id=b.id) ORDER BY b.id DESC LIMIT 1").fetchone()
+            rows = conn.execute("SELECT chat_id,message_id FROM broadcast_message_ids WHERE batch_id=?", (batch["id"],)).fetchall() if batch else []
+        if not batch or not rows:
+            await query.answer("ما كاش إشعار جماعي محفوظ للحذف.", show_alert=True); return
+        deleted = failed_delete = 0
+        for item in rows:
+            try:
+                await context.bot.delete_message(chat_id=int(item["chat_id"]), message_id=int(item["message_id"]))
+                deleted += 1
+            except Exception as exc:
+                failed_delete += 1
+                logger.info("Could not delete broadcast message chat=%s message=%s: %s", item["chat_id"], item["message_id"], exc)
+        with db() as conn:
+            conn.execute("UPDATE broadcast_batches SET deleted_at=? WHERE id=?", (now_text(), batch["id"]))
+        await edit_query_message(query,
+            f"🗑 انتهت محاولة حذف آخر إشعار.\nتم حذف الرسائل: {deleted}\nتعذّر حذف: {failed_delete}\n\nقد يتعذّر الحذف إذا تجاوزت الرسالة مدة الحذف المسموحة أو لم تعد متاحة.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 لوحة الإدارة", callback_data="adm_home")]])
         )
         return
