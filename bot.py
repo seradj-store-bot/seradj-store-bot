@@ -1301,25 +1301,15 @@ def toplex_group_rows(offset=0, page_size=8):
             continue
         groups.setdefault(key, []).append(row)
     items = sorted(groups.items(), key=lambda x: (x[1][0]["local_product_name"] or x[1][0]["name"]).casefold())
-    pages = max(1, (len(items) + page_size - 1) // page_size)
-    current_page = min(pages - 1, max(0, offset // page_size))
     kb = []
     for key, members in items[offset:offset+page_size]:
         label = members[0]["local_product_name"] or members[0]["name"].split(" ", 1)[0]
         active = sum(1 for m in members if int(m["enabled"] or 0))
-        kb.append([InlineKeyboardButton(f"📱 {label[:28]} · {len(members)} عرض · {active} مفعّل", callback_data=f"tplex:group:{key}:{current_page}")])
+        kb.append([InlineKeyboardButton(f"📱 {label[:28]} · {len(members)} عرض · {active} مفعّل", callback_data=f"tplex:group:{key}")])
     nav=[]
-    if current_page: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"tplex:groups:{(current_page-1)*page_size}"))
-    nav.append(InlineKeyboardButton(f"📄 {current_page+1}/{pages}", callback_data="tplex:noop"))
-    if current_page + 1 < pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"tplex:groups:{(current_page+1)*page_size}"))
+    if offset: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"tplex:groups:{max(0,offset-page_size)}"))
+    if offset+page_size < len(items): nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"tplex:groups:{offset+page_size}"))
     if nav: kb.append(nav)
-    if pages > 1:
-        for start in range(0, pages, 5):
-            page_row = []
-            for page_number in range(start, min(start + 5, pages)):
-                label = f"【{page_number+1}】" if page_number == current_page else str(page_number+1)
-                page_row.append(InlineKeyboardButton(label, callback_data=f"tplex:groups:{page_number*page_size}"))
-            kb.append(page_row)
     kb.append([InlineKeyboardButton("🔙 القائمة", callback_data="tplex:home")])
     return InlineKeyboardMarkup(kb), len(items)
 
@@ -1338,20 +1328,10 @@ def toplex_product_keyboard(offset=0, page_size=8):
     for r in rows:
         mark = "🟢" if int(r["enabled"] or 0) else "⚪"
         kb.append([InlineKeyboardButton(f"{mark} {r['name'][:38]} · {r['pricing_type']}", callback_data=f"tplex:item:{r['external_id']}")])
-    pages = max(1, (total + page_size - 1) // page_size)
-    current_page = min(pages - 1, max(0, offset // page_size))
     nav=[]
-    if current_page: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"tplex:list:{(current_page-1)*page_size}"))
-    nav.append(InlineKeyboardButton(f"📄 {current_page+1}/{pages}", callback_data="tplex:noop"))
-    if current_page + 1 < pages: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"tplex:list:{(current_page+1)*page_size}"))
+    if offset: nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"tplex:list:{max(0,offset-page_size)}"))
+    if offset+page_size < total: nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"tplex:list:{offset+page_size}"))
     if nav: kb.append(nav)
-    if pages > 1:
-        for start in range(0, pages, 5):
-            page_row = []
-            for page_number in range(start, min(start + 5, pages)):
-                label = f"【{page_number+1}】" if page_number == current_page else str(page_number+1)
-                page_row.append(InlineKeyboardButton(label, callback_data=f"tplex:list:{page_number*page_size}"))
-            kb.append(page_row)
     kb.append([InlineKeyboardButton("🔙 القائمة", callback_data="tplex:home")])
     return InlineKeyboardMarkup(kb), total
 
@@ -4724,6 +4704,54 @@ async def create_wallet_order(message, context, player_id, user=None):
         [InlineKeyboardButton("❌ رفض الطلب", callback_data=f"status:{order_id}:rejected")],
     ])
     await dispatch_order_to_group(context, order_id, user, draft, player_id, draft.get("method", "رصيد المحفظة"), price, points_used)
+
+    # Paid TopLexCard-mapped wallet orders are submitted immediately after the
+    # wallet debit and local order commit. Supplier submission uses a stable
+    # client_reference and the submit helper refuses unsafe duplicate retries.
+    supplier_notice = ""
+    with db() as conn:
+        supplier_mapping = conn.execute(
+            "SELECT external_id FROM toplex_products WHERE local_offer_id=? AND enabled=1 LIMIT 1",
+            (draft.get("offer_id"),),
+        ).fetchone()
+    if supplier_mapping:
+        try:
+            supplier_result = await toplex_submit_local_order(order_id)
+            if supplier_result:
+                supplier_state = str(supplier_result.get("status", "pending")).lower()
+                if supplier_state == "failed":
+                    supplier_notice = "\n⚠️ المورد رفض الطلب. الإدارة ستراجع الحالة قبل أي إعادة إرسال."
+                else:
+                    supplier_notice = "\n🚀 تم إرسال طلبك تلقائياً إلى المورد بنجاح."
+                if ADMIN_ID:
+                    try:
+                        await context.bot.send_message(
+                            chat_id=ADMIN_ID,
+                            text=(f"🔌 TopLexCard — طلب محفظة #{order_id}\n"
+                                  f"الحالة لدى المورد: {supplier_state}\n"
+                                  f"مرجع الطلب: {supplier_result.get('client_reference', '')}\n"
+                                  + ("راجع الطلب عبر /tplexcheck " + str(order_id) if supplier_state not in ("completed", "failed") else "")),
+                        )
+                    except Exception:
+                        logger.exception("تعذر إرسال إشعار طلب TopLexCard للإدارة")
+            else:
+                supplier_notice = "\n⚠️ لم يُعثر على ربط المورد لهذا العرض؛ أبلغ الإدارة للمراجعة."
+        except Exception as exc:
+            logger.exception("TopLexCard automatic wallet-order submission failed for local order %s", order_id)
+            supplier_notice = "\n⚠️ تعذر تأكيد إرسال الطلب للمورد. لا تعاود الطلب؛ الإدارة ستتحقق من الحالة."
+            if ADMIN_ID:
+                try:
+                    await context.bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=(f"⚠️ فشل/عدم تأكد إرسال طلب TopLexCard تلقائياً\n"
+                              f"الطلب المحلي: #{order_id}\n"
+                              f"الخطأ: {str(exc)[:700]}\n"
+                              f"افحص أولاً: /tplexcheck {order_id}\n"
+                              "لا تنشئ طلباً جديداً ولا تغيّر client_reference."),
+                    )
+                except Exception:
+                    logger.exception("تعذر إرسال تنبيه خطأ TopLexCard للإدارة")
+
     context.user_data.pop("order_draft", None)
     context.user_data.pop("pending_player_id", None)
     context.user_data.pop("awaiting_player_id", None)
@@ -4737,7 +4765,7 @@ async def create_wallet_order(message, context, player_id, user=None):
     if task and not task.done(): task.cancel()
     if draft.get("cart_mode"):
         context.user_data.pop("cart", None)
-    await message.reply_text(f"✅ تم تسجيل طلبك #{order_id}.\n💰 المبلغ المخصوم: {price} {wallet_ccy}\n🎁 النقاط المستخدمة: {points_used}\nسيتم إعلامك عند تحديث الحالة.", reply_markup=main_keyboard(user.id))
+    await message.reply_text(f"✅ تم تسجيل طلبك #{order_id}.\n💰 المبلغ المخصوم: {price} {wallet_ccy}\n🎁 النقاط المستخدمة: {points_used}{supplier_notice}\nسيتم إعلامك عند تحديث الحالة.", reply_markup=main_keyboard(user.id))
 
 
 async def create_credit_order(message, context, player_id, user=None):
@@ -6137,29 +6165,23 @@ async def callback_handler(update, context):
             await query.answer()
             await edit_query_message(query, f"📱 التطبيقات المجمّعة تلقائيًا — {total} تطبيق/مجموعة\nاختار التطبيق لاستيراد كل عروضه دفعة واحدة:", reply_markup=kb); return
         if action == "group" and len(parts) >= 3:
-            group_key = parts[2]
-            return_page = max(0, int(parts[3])) if len(parts) > 3 and parts[3].isdigit() else 0
+            group_key = ":".join(parts[2:])
             members = toplex_group_products(group_key)
             if not members:
                 await query.answer("المجموعة غير موجودة", show_alert=True); return
             local_name = next((str(r["local_product_name"] or "").strip() for r in members if str(r["local_product_name"] or "").strip()), members[0]["name"].split(" ",1)[0])
             available = sum(1 for r in members if int(r["available"] or 0) and r["pricing_type"] in ("fixed", "quote"))
             body = f"📱 {local_name}\nعدد عروض المورد: {len(members)}\nعروض متاحة: {available}\n\n" + "\n".join(f"• {r['local_offer_name'] or r['name']} — {r['supplier_price']} {r['currency']}" for r in members[:18])
-            kb = [[InlineKeyboardButton("📥 استيراد كل العروض كتطبيق واحد", callback_data=f"tplex:importgroup:{group_key}:{return_page}")], [InlineKeyboardButton("✏️ تعديل اسم التطبيق", callback_data=f"tplex:renameapp:{group_key}:{return_page}")]]
+            kb = [[InlineKeyboardButton("📥 استيراد كل العروض كتطبيق واحد", callback_data=f"tplex:importgroup:{group_key}")], [InlineKeyboardButton("✏️ تعديل اسم التطبيق", callback_data=f"tplex:renameapp:{group_key}")]]
             for offer_row in members[:20]:
                 kb.append([InlineKeyboardButton("✏️ " + str(offer_row["local_offer_name"] or offer_row["name"])[:42], callback_data=f"tplex:renameoffer:{offer_row['external_id']}")])
-            kb.append([InlineKeyboardButton("⬅️ رجوع", callback_data=f"tplex:groups:{return_page*8}")])
+            kb.append([InlineKeyboardButton("⬅️ رجوع", callback_data="tplex:groups:0")])
             await query.answer(); await edit_query_message(query, body[:3800], reply_markup=InlineKeyboardMarkup(kb)); return
         if action == "renameapp" and len(parts) >= 3:
-            group_key = parts[2]
-            return_page = max(0, int(parts[3])) if len(parts) > 3 and parts[3].isdigit() else 0
-            context.user_data["toplex_rename_app"] = group_key
-            context.user_data["toplex_rename_app_page"] = return_page
+            group_key = ":".join(parts[2:]); context.user_data["toplex_rename_app"] = group_key
             await query.answer(); await query.message.reply_text("أرسل الاسم الجديد للتطبيق. هذا يغيّر الاسم الظاهر داخل متجرك فقط ولا يغيّر معرفات المورد. /cancel للإلغاء."); return
         if action == "importgroup" and len(parts) >= 3:
-            group_key = parts[2]
-            return_page = max(0, int(parts[3])) if len(parts) > 3 and parts[3].isdigit() else 0
-            members = toplex_group_products(group_key)
+            group_key = ":".join(parts[2:]); members = toplex_group_products(group_key)
             eligible = [r for r in members if r["pricing_type"] in ("fixed", "quote") and int(r["available"] or 0)]
             if not eligible:
                 await query.answer("لا توجد عروض متاحة للاستيراد", show_alert=True); return
@@ -6170,7 +6192,7 @@ async def callback_handler(update, context):
                 if existing_game:
                     gid = int(existing_game)
                 else:
-                    cur = conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category,app_group) VALUES(?,?,?,?,?,?,?,?,?)", (local_name,"🎙️",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app","audio"))
+                    cur = conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)", (local_name,"📱",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
                     gid = cur.lastrowid
                 # TopLex apps fulfill every product through Player ID. The normal
                 # storefront requires an active recharge_method, so create/reuse one.
@@ -6191,9 +6213,9 @@ async def callback_handler(update, context):
                     cur = conn.execute("INSERT INTO offers(game_id,recharge_method_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,price_usd,price_usd_trader,active,sort_order) VALUES(?,?,?,?,?,?,?,?,?,1,0)", (gid,method_id,offer_name,0,0,0,0,retail,wholesale))
                     conn.execute("UPDATE toplex_products SET enabled=1,local_game_id=?,local_offer_id=?,mapping_mode='created',local_product_name=?,local_offer_name=?,updated_at=? WHERE external_id=?", (gid,cur.lastrowid,"",offer_name,now_text(),product["external_id"]))
                     created += 1
-                conn.execute("UPDATE games SET name=?, app_group='audio', emoji='🎙️' WHERE id=?", (local_name,gid))
+                conn.execute("UPDATE games SET name=? WHERE id=?", (local_name,gid))
             await query.answer("تم استيراد التطبيق", show_alert=True)
-            await edit_query_message(query, f"✅ تم استيراد {local_name} كتطبيق واحد.\nالعروض الجديدة: {created}\nالعروض التي كانت مرتبطة سابقًا تم الاحتفاظ بها.\n\nيمكنك تعديل اسم التطبيق أو كل عرض لاحقًا.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تعديل اسم التطبيق",callback_data=f"tplex:renameapp:{group_key}:{return_page}")],[InlineKeyboardButton("رجوع للتطبيقات",callback_data=f"tplex:groups:{return_page*8}")]])); return
+            await edit_query_message(query, f"✅ تم استيراد {local_name} كتطبيق واحد.\nالعروض الجديدة: {created}\nالعروض التي كانت مرتبطة سابقًا تم الاحتفاظ بها.\n\nيمكنك تعديل اسم التطبيق أو كل عرض لاحقًا.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تعديل اسم التطبيق",callback_data=f"tplex:renameapp:{group_key}")],[InlineKeyboardButton("رجوع للتطبيقات",callback_data="tplex:groups:0")]])); return
         if action == "list":
             offset = max(0, int(parts[2])) if len(parts)>2 else 0
             kb,total=toplex_product_keyboard(offset)
@@ -6226,7 +6248,7 @@ async def callback_handler(update, context):
             if r["pricing_type"] not in ("fixed", "quote"): await query.answer("نوع التسعير غير مدعوم.",show_alert=True); return
             if not int(r["available"] or 0): await query.answer("المنتج غير متاح لدى المورد حاليًا.",show_alert=True); return
             with db() as conn:
-                cur=conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category,app_group) VALUES(?,?,?,?,?,?,?,?,?)",(r["name"],"🎙️",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app","audio"))
+                cur=conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(r["name"],"📱",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
                 gid=cur.lastrowid
                 method_cur=conn.execute("INSERT INTO recharge_methods(game_id,title,method_type,prompt,active) VALUES(?,?,?,?,1)",(gid,"Player ID","id","🆔 أرسل Player ID الخاص بالخدمة."))
                 method_id=method_cur.lastrowid
@@ -10771,11 +10793,7 @@ async def text_handler(update, context):
             conn.execute("UPDATE toplex_products SET local_product_name=? WHERE external_id IN (" + ",".join("?" for _ in members) + ")", (text, *[r["external_id"] for r in members]))
             for gid in game_ids:
                 conn.execute("UPDATE games SET name=? WHERE id=?", (text, gid))
-        return_page = max(0, int(context.user_data.pop("toplex_rename_app_page", 0) or 0))
-        await message.reply_text(
-            f"✅ تم تغيير اسم التطبيق إلى: {text}",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("الرجوع لقائمة تطبيقات المورد", callback_data=f"tplex:groups:{return_page*8}")]])
-        )
+        await message.reply_text(f"✅ تم تغيير اسم التطبيق إلى: {text}")
         return
     if is_admin(user_id) and context.user_data.get("toplex_rename_offer"):
         ext_id = context.user_data.pop("toplex_rename_offer")
@@ -10817,7 +10835,6 @@ async def text_handler(update, context):
             trader=supplier*(1+float(get_setting("toplex_trader_margin","10"))/100)
             conn.execute("UPDATE offers SET price_baridi=0,price_baridi_trader=0,price_usd=?,price_usd_trader=? WHERE id=?",(customer,trader,offer_id))
             conn.execute("UPDATE toplex_products SET enabled=1,local_game_id=?,local_offer_id=?,mapping_mode='linked',updated_at=? WHERE external_id=?",(row["game_id"],offer_id,now_text(),ext_id))
-            conn.execute("UPDATE games SET app_group='audio', emoji='🎙️' WHERE id=? AND category='app'", (row["game_id"],))
         await update.message.reply_text(f"✅ تم ربط المنتج بالعرض #{offer_id}.\nسعر المورد: {supplier:.2f}$\nالزبون (+{get_setting('toplex_customer_margin','20')}%): {customer:.2f}$\nالتاجر (+{get_setting('toplex_trader_margin','10')}%): {trader:.2f}$\nFlexy لم يتم تغيير آليته.")
         return
 
