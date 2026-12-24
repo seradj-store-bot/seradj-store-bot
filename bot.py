@@ -1081,17 +1081,15 @@ async def toplex_get_quote(external_id, quantity):
 async def toplex_public_quantity_tiers(product):
     """Build ready-to-buy quantity tiers and price each one with supplier quotes.
 
-    The first customer-facing tier is 114% of the supplier minimum, rounded
-    upward to the next thousand; larger tiers are multiples of that quantity.
-    Every displayed price is still fetched from /pub/quote (never estimated).
+    The first customer-facing tier is exactly the supplier's minimum quantity.
+    Larger tiers are multiples of that minimum. Every displayed price is
+    fetched from /pub/quote; quantities are never rounded to an arbitrary 1,000.
     """
     minimum = max(1, int(float(product["min_quantity"] or 1)))
     maximum = int(float(product["max_quantity"] or 0))
-    first = ((minimum * 114 + 99999) // 100000) * 1000
-    if first < minimum:
-        first = minimum
+    first = minimum
     if maximum > 0 and first > maximum:
-        first = minimum
+        return []
     multipliers = (1, 2, 3, 4, 5, 10)
     tiers = []
     seen = set()
@@ -1373,11 +1371,13 @@ async def toplex_sync_catalog():
                      str(item.get("currency", "USD")), int(bool(item.get("available"))), str(item.get("pricing_type", "fixed")),
                      float(item.get("min_quantity") or 0), float(item.get("max_quantity") or 0), str(item.get("unit_name", "")), now_text()))
                 # Keep linked fixed-price offers synchronized with supplier cost and configured margins.
-                linked = conn.execute("SELECT enabled,local_offer_id FROM toplex_products WHERE external_id=?", (external_id,)).fetchone()
+                linked = conn.execute("SELECT enabled,local_offer_id,local_game_id FROM toplex_products WHERE external_id=?", (external_id,)).fetchone()
+                if linked and linked["local_game_id"]:
+                    conn.execute("UPDATE games SET category='app',app_group='audio',emoji='🎙️' WHERE id=?", (linked["local_game_id"],))
                 if linked and int(linked["enabled"] or 0) and linked["local_offer_id"] and str(item.get("pricing_type", "fixed")) == "fixed":
                     supplier_price = float(item.get("price") or 0)
-                    retail = supplier_price * (1 + float(get_setting("toplex_customer_margin", "20")) / 100)
-                    wholesale = supplier_price * (1 + float(get_setting("toplex_trader_margin", "10")) / 100)
+                    retail = max(1.90, supplier_price * (1 + float(get_setting("toplex_customer_margin", "20")) / 100))
+                    wholesale = max(1.90, supplier_price * (1 + float(get_setting("toplex_trader_margin", "10")) / 100))
                     conn.execute("UPDATE offers SET price_baridi=0,price_baridi_trader=0,price_usd=?,price_usd_trader=? WHERE id=?", (retail, wholesale, linked["local_offer_id"]))
                 total += 1
         page += 1
@@ -6330,8 +6330,9 @@ async def callback_handler(update, context):
             with db() as conn:
                 if existing_game:
                     gid = int(existing_game)
+                    conn.execute("UPDATE games SET category='app',app_group='audio',emoji='🎙️' WHERE id=?", (gid,))
                 else:
-                    cur = conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)", (local_name,"📱",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
+                    cur = conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category,app_group) VALUES(?,?,?,?,?,?,?,?,?)", (local_name,"🎙️",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app","audio"))
                     gid = cur.lastrowid
                 # TopLex apps fulfill every product through Player ID. The normal
                 # storefront requires an active recharge_method, so create/reuse one.
@@ -6346,8 +6347,8 @@ async def callback_handler(update, context):
                         # Repair older imported offers that were created without a method.
                         conn.execute("UPDATE offers SET recharge_method_id=? WHERE id=? AND game_id=? AND recharge_method_id IS NULL", (method_id, product["local_offer_id"], gid))
                         continue
-                    retail = float(product["supplier_price"] or 0) * (1 + float(get_setting("toplex_customer_margin","20"))/100)
-                    wholesale = float(product["supplier_price"] or 0) * (1 + float(get_setting("toplex_trader_margin","10"))/100)
+                    retail = max(1.90, float(product["supplier_price"] or 0) * (1 + float(get_setting("toplex_customer_margin","20"))/100))
+                    wholesale = max(1.90, float(product["supplier_price"] or 0) * (1 + float(get_setting("toplex_trader_margin","10"))/100))
                     offer_name = str(product["name"] or "Offer")
                     cur = conn.execute("INSERT INTO offers(game_id,recharge_method_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,price_usd,price_usd_trader,active,sort_order) VALUES(?,?,?,?,?,?,?,?,?,1,0)", (gid,method_id,offer_name,0,0,0,0,retail,wholesale))
                     conn.execute("UPDATE toplex_products SET enabled=1,local_game_id=?,local_offer_id=?,mapping_mode='created',local_product_name=?,local_offer_name=?,updated_at=? WHERE external_id=?", (gid,cur.lastrowid,"",offer_name,now_text(),product["external_id"]))
@@ -6387,12 +6388,12 @@ async def callback_handler(update, context):
             if r["pricing_type"] not in ("fixed", "quote"): await query.answer("نوع التسعير غير مدعوم.",show_alert=True); return
             if not int(r["available"] or 0): await query.answer("المنتج غير متاح لدى المورد حاليًا.",show_alert=True); return
             with db() as conn:
-                cur=conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(r["name"],"📱",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
+                cur=conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category,app_group) VALUES(?,?,?,?,?,?,?,?,?)",(r["name"],"🎙️",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app","audio"))
                 gid=cur.lastrowid
                 method_cur=conn.execute("INSERT INTO recharge_methods(game_id,title,method_type,prompt,active) VALUES(?,?,?,?,1)",(gid,"Player ID","id","🆔 أرسل Player ID الخاص بالخدمة."))
                 method_id=method_cur.lastrowid
-                customer=float(r["supplier_price"])*(1+float(get_setting("toplex_customer_margin","20"))/100)
-                trader=float(r["supplier_price"])*(1+float(get_setting("toplex_trader_margin","10"))/100)
+                customer=max(1.90, float(r["supplier_price"])*(1+float(get_setting("toplex_customer_margin","20"))/100))
+                trader=max(1.90, float(r["supplier_price"])*(1+float(get_setting("toplex_trader_margin","10"))/100))
                 cur=conn.execute("INSERT INTO offers(game_id,recharge_method_id,name,price_baridi,price_flexy,price_baridi_trader,price_flexy_trader,price_usd,price_usd_trader,active,sort_order) VALUES(?,?,?,?,?,?,?,?,?,1,0)",(gid,method_id,r["name"],0,0,0,0,customer,trader))
                 oid=cur.lastrowid
                 conn.execute("UPDATE toplex_products SET enabled=1,local_game_id=?,local_offer_id=?,mapping_mode='created',updated_at=? WHERE external_id=?",(gid,oid,now_text(),ext_id))
@@ -10970,9 +10971,10 @@ async def text_handler(update, context):
                 await update.message.reply_text("❌ المنتج غير متاح لدى المورد حاليًا.")
                 return
             supplier=float(product["supplier_price"] or 0)
-            customer=supplier*(1+float(get_setting("toplex_customer_margin","20"))/100)
-            trader=supplier*(1+float(get_setting("toplex_trader_margin","10"))/100)
+            customer=max(1.90, supplier*(1+float(get_setting("toplex_customer_margin","20"))/100))
+            trader=max(1.90, supplier*(1+float(get_setting("toplex_trader_margin","10"))/100))
             conn.execute("UPDATE offers SET price_baridi=0,price_baridi_trader=0,price_usd=?,price_usd_trader=? WHERE id=?",(customer,trader,offer_id))
+            conn.execute("UPDATE games SET category='app',app_group='audio',emoji='🎙️' WHERE id=?", (row["game_id"],))
             conn.execute("UPDATE toplex_products SET enabled=1,local_game_id=?,local_offer_id=?,mapping_mode='linked',updated_at=? WHERE external_id=?",(row["game_id"],offer_id,now_text(),ext_id))
         await update.message.reply_text(f"✅ تم ربط المنتج بالعرض #{offer_id}.\nسعر المورد: {supplier:.2f}$\nالزبون (+{get_setting('toplex_customer_margin','20')}%): {customer:.2f}$\nالتاجر (+{get_setting('toplex_trader_margin','10')}%): {trader:.2f}$\nFlexy لم يتم تغيير آليته.")
         return
