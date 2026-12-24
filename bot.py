@@ -1053,6 +1053,8 @@ def init_aitoolify_tables():
             if name not in cols: conn.execute(f"ALTER TABLE aitoolify_products ADD COLUMN {name} {definition}")
         order_cols={r["name"] for r in conn.execute("PRAGMA table_info(aitoolify_supplier_orders)").fetchall()}
         if "quantity" not in order_cols: conn.execute("ALTER TABLE aitoolify_supplier_orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1")
+        # Internal supplier-origin marker must never be exposed as a storefront description.
+        conn.execute("UPDATE games SET description='' WHERE description='Imported from AIToolify'")
 
 
 def aitoolify_group_key(name):
@@ -1122,7 +1124,7 @@ def aitoolify_import_all_products():
         local_name=next((str(r["local_product_name"] or "").strip() for r in members if str(r["local_product_name"] or "").strip()),members[0]["supplier_name"].split(" ",1)[0])
         with db() as conn:
             existing=next((r["local_game_id"] for r in members if r["local_game_id"]),None)
-            gid=int(existing) if existing else conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(local_name,"📱",1,"Imported from AIToolify","","none","none","app")).lastrowid
+            gid=int(existing) if existing else conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(local_name,"📱",1,"","","none","none","app")).lastrowid
             method=conn.execute("SELECT id FROM recharge_methods WHERE game_id=? AND active=1 ORDER BY id LIMIT 1",(gid,)).fetchone()
             mid=int(method["id"]) if method else conn.execute("INSERT INTO recharge_methods(game_id,title,method_type,prompt,active) VALUES(?,?,?,?,1)",(gid,"بدون بيانات إضافية","none","")).lastrowid
             for r in eligible:
@@ -6662,7 +6664,7 @@ async def callback_handler(update, context):
             local_name=next((str(r["local_product_name"] or "").strip() for r in members if str(r["local_product_name"] or "").strip()),members[0]["supplier_name"].split(" ",1)[0])
             created=0
             with db() as conn:
-                gid=int(existing) if existing else conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(local_name,"📱",1,"Imported from AIToolify","","none","none","app")).lastrowid
+                gid=int(existing) if existing else conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(local_name,"📱",1,"","","none","none","app")).lastrowid
                 method=conn.execute("SELECT id FROM recharge_methods WHERE game_id=? AND active=1 ORDER BY id LIMIT 1",(gid,)).fetchone()
                 mid=int(method["id"]) if method else conn.execute("INSERT INTO recharge_methods(game_id,title,method_type,prompt,active) VALUES(?,?,?,?,1)",(gid,"بدون بيانات إضافية","none","",)).lastrowid
                 for r in eligible:
