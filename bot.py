@@ -884,6 +884,7 @@ async def post_init(application):
     _track_sim_lifecycle_task(scheduled_broadcast_loop(application), "scheduled-broadcast-loop")
     _track_sim_lifecycle_task(store_schedule_loop(application), "store-schedule-loop")
     _track_sim_lifecycle_task(marketing_reminder_loop(application), "marketing-reminder-loop")
+    _track_sim_lifecycle_task(toplex_status_sync_loop(application), "toplex-status-sync-loop")
     _track_sim_lifecycle_task(
         send_system_log(application.bot, "🟢 تم تشغيل البوت بنجاح.", "START"),
         "startup-system-log",
@@ -1111,6 +1112,13 @@ async def toplex_public_quantity_tiers(product):
     return tiers
 
 
+def toplex_audio_minimum_usd(game_id):
+    """Return the minimum sale price for an audio-app game, otherwise None."""
+    with db() as conn:
+        row = conn.execute("SELECT app_group FROM games WHERE id=? AND category='app'", (int(game_id),)).fetchone()
+    return 1.90 if row and str(row["app_group"] or "phone") == "audio" else None
+
+
 def toplex_order_reference(local_order_id):
     return f"SERADJ-{int(local_order_id)}"
 
@@ -1129,7 +1137,7 @@ async def toplex_submit_local_order(local_order_id):
         if not int(row["available"] or 0):
             raise RuntimeError("المنتج غير متاح لدى المورد حاليًا.")
         existing = conn.execute("SELECT * FROM toplex_supplier_orders WHERE local_order_id=?", (int(local_order_id),)).fetchone()
-        if existing and existing["status"] in ("pending", "completed", "failed"):
+        if existing and existing["status"] in ("pending", "completed", "failed", "cancelled"):
             return dict(existing)
         if existing and existing["status"] == "unknown":
             raise RuntimeError("حالة الطلب لدى المورد غير مؤكدة. افحصها عبر /tplexcheck قبل أي محاولة أخرى؛ لن نكرر الشراء تلقائيًا.")
@@ -1163,21 +1171,108 @@ async def toplex_submit_local_order(local_order_id):
         raise RuntimeError("نتيجة إرسال الطلب غير مؤكدة. لا تعاود الشراء بمرجع جديد؛ افحص الطلب لدى المورد أولًا.") from None
     if not isinstance(result, dict): result = {"raw": str(result)}
     data = result.get("order", result)
-    supplier_status = str(data.get("status", "pending")).lower()
-    if supplier_status not in ("pending", "completed", "failed"):
-        supplier_status = "pending"
+    supplier_status = toplex_normalize_status(data.get("status", "pending"))
+    # Keep the supplier's cancellation distinct from an API/transport failure.
+    supplier_status_db = "cancelled" if supplier_status == "cancelled" else supplier_status
     supplier_ref = str(data.get("order_reference") or data.get("reference") or data.get("id") or reference)
     with db() as conn:
-        conn.execute("""UPDATE toplex_supplier_orders SET supplier_reference=?,status=?,supplier_status=?,response_json=?,last_error='',submitted_at=?,updated_at=? WHERE local_order_id=?""", (supplier_ref,supplier_status,supplier_status,json.dumps(result,ensure_ascii=False)[:12000],now_text(),now_text(),int(local_order_id)))
-    return {"status": supplier_status, "supplier_reference": supplier_ref, "client_reference": reference, "external_id": row["external_id"]}
+        conn.execute("""UPDATE toplex_supplier_orders SET supplier_reference=?,status=?,supplier_status=?,response_json=?,last_error='',submitted_at=?,updated_at=? WHERE local_order_id=?""", (supplier_ref,supplier_status_db,supplier_status_db,json.dumps(result,ensure_ascii=False)[:12000],now_text(),now_text(),int(local_order_id)))
+    return {"status": supplier_status_db, "supplier_reference": supplier_ref, "client_reference": reference, "external_id": row["external_id"]}
+
+
+def toplex_normalize_status(value):
+    raw = str(value or "pending").strip().lower().replace(" ", "_")
+    if raw in ("completed", "complete", "success", "successful", "done", "finished"):
+        return "completed"
+    if raw in ("cancelled", "canceled", "failed", "failure", "rejected", "declined", "refunded"):
+        return "cancelled"
+    if raw in ("pending", "processing", "in_progress", "queued", "created", "accepted", "running"):
+        return "pending"
+    return "pending"
+
+
+async def toplex_apply_local_status(local_order_id, supplier_status, application=None):
+    """Apply supplier terminal status to the store exactly once, including wallet refund/rewards."""
+    local_status = "completed" if supplier_status == "completed" else ("rejected" if supplier_status == "cancelled" else None)
+    if not local_status:
+        return False
+    reward = 0.0
+    with db() as conn:
+        order = conn.execute("""SELECT o.id,o.user_id,o.status,o.price,o.currency,o.points_awarded,o.points_used,
+                    o.wallet_charged,o.wallet_refunded,o.credit_charged,o.credit_refunded,o.player_id,
+                    u.account_type
+             FROM orders o LEFT JOIN users u ON u.user_id=o.user_id WHERE o.id=?""", (int(local_order_id),)).fetchone()
+        if not order or order["status"] in ("completed", "rejected"):
+            return False
+        if local_status == "completed" and not int(order["points_awarded"] or 0):
+            reward = max(0.0, float(order["price"] or 0)) * (0.5 if order["account_type"] == "trader" else 1.0)
+            if str(order["currency"] or "DA").upper() == "USD":
+                conn.execute("UPDATE users SET points_usd=COALESCE(points_usd,0)+? WHERE user_id=?", (reward, order["user_id"]))
+            else:
+                conn.execute("UPDATE users SET points_da=COALESCE(points_da,0)+? WHERE user_id=?", (reward, order["user_id"]))
+            conn.execute("UPDATE orders SET points_awarded=1 WHERE id=?", (int(local_order_id),))
+        if local_status == "rejected":
+            if int(order["wallet_charged"] or 0) and not int(order["wallet_refunded"] or 0):
+                col = "balance_usd" if str(order["currency"] or "DA").upper() == "USD" else "balance"
+                amount = float(order["price"] or 0) if col == "balance_usd" else int(order["price"] or 0)
+                conn.execute(f"UPDATE users SET {col}={col}+?, points=points+? WHERE user_id=?", (amount, int(order["points_used"] or 0), order["user_id"]))
+                conn.execute("UPDATE orders SET wallet_refunded=1 WHERE id=?", (int(local_order_id),))
+            elif int(order["points_used"] or 0):
+                conn.execute("UPDATE users SET points=points+? WHERE user_id=?", (int(order["points_used"] or 0), order["user_id"]))
+            if int(order["credit_charged"] or 0) and not int(order["credit_refunded"] or 0):
+                amount = int(order["price"] or 0)
+                conn.execute("UPDATE users SET credit_debt=MAX(0,credit_debt-?), credit_due_at=CASE WHEN MAX(0,credit_debt-?)=0 THEN '' ELSE credit_due_at END WHERE user_id=?", (amount, amount, order["user_id"]))
+                conn.execute("UPDATE orders SET credit_refunded=1 WHERE id=?", (int(local_order_id),))
+        if local_status in ("completed", "rejected") and str(order["player_id"] or "").startswith("LOGIN EMAIL:"):
+            conn.execute("UPDATE orders SET player_id='[تم حذف بيانات الدخول بعد المعالجة]' WHERE id=?", (int(local_order_id),))
+        conn.execute("UPDATE orders SET status=? WHERE id=? AND status NOT IN ('completed','rejected')", (local_status, int(local_order_id)))
+        user_id = int(order["user_id"])
+        amount_text = format_order_amount(order["price"], order["currency"])
+    if application is not None:
+        if local_status == "completed":
+            message = f"🎉 تم إكمال طلبك تلقائياً من المورد!\n\n🔢 رقم الطلب: REQ{int(local_order_id):06d}\n💰 المبلغ: {amount_text}\n✅ تم إتمام الطلب بنجاح." + (f"\n🎁 تمت إضافة {reward:g} نقطة مكافأة." if reward else "")
+        else:
+            message = f"🚫 ألغى المورد طلبك.\n\n🔢 رقم الطلب: REQ{int(local_order_id):06d}\n💰 المبلغ: {amount_text}\n💳 تمت إعادة رصيد المحفظة/النقاط المستحقة تلقائياً إذا كان الدفع منها."
+        try:
+            await application.bot.send_message(chat_id=user_id, text=message)
+        except Exception:
+            logger.exception("Could not notify customer about TopLexCard status for order %s", local_order_id)
+        if ADMIN_ID:
+            try:
+                await application.bot.send_message(chat_id=ADMIN_ID, text=f"🔄 تحديث تلقائي من TopLexCard للطلب #{local_order_id}: {'مكتمل ✅' if local_status == 'completed' else 'ملغي 🚫'}")
+            except Exception:
+                logger.exception("Could not notify admin about TopLexCard status for order %s", local_order_id)
+    return True
+
+
+async def toplex_status_sync_loop(application):
+    """Poll supplier order states and mirror terminal changes into local orders."""
+    while True:
+        try:
+            with db() as conn:
+                rows = conn.execute("""SELECT s.local_order_id,s.status FROM toplex_supplier_orders s
+                    JOIN orders o ON o.id=s.local_order_id
+                    WHERE o.status NOT IN ('completed','rejected')
+                      AND s.status IN ('pending','unknown','completed','cancelled','failed')
+                    ORDER BY s.local_order_id LIMIT 100""").fetchall()
+            for row in rows:
+                try:
+                    status = await toplex_refresh_local_order(int(row["local_order_id"]))
+                    if status in ("completed", "cancelled", "failed"):
+                        await toplex_apply_local_status(int(row["local_order_id"]), "cancelled" if status == "failed" else status, application)
+                except Exception:
+                    logger.exception("TopLexCard status sync failed for local order %s", row["local_order_id"])
+        except Exception:
+            logger.exception("TopLexCard status sync loop error")
+        await asyncio.sleep(60)
 
 
 async def toplex_refresh_local_order(local_order_id):
     with db() as conn:
         row = conn.execute("SELECT client_reference,status,supplier_reference FROM toplex_supplier_orders WHERE local_order_id=?", (int(local_order_id),)).fetchone()
     if not row: raise RuntimeError("لا يوجد طلب مورد مرتبط بهذا الطلب المحلي.")
-    if row["status"] in ("completed", "failed"):
-        return row["status"]
+    if row["status"] in ("completed", "failed", "cancelled"):
+        return "cancelled" if row["status"] == "failed" else row["status"]
     reference = row["client_reference"]
     try:
         result = await asyncio.to_thread(toplex_api_request, "GET", "/pub/orders/" + quote(str(reference), safe=""))
@@ -1189,8 +1284,9 @@ async def toplex_refresh_local_order(local_order_id):
             return "not_found_safe_to_retry"
         raise
     data = result.get("order", result) if isinstance(result, dict) else {}
-    status = str(data.get("status", "pending")).lower()
-    if status not in ("pending", "completed", "failed"): status = "pending"
+    status = toplex_normalize_status(data.get("status", "pending"))
+    if status == "cancelled":
+        status = "cancelled"
     with db() as conn:
         conn.execute("UPDATE toplex_supplier_orders SET status=?,supplier_status=?,response_json=?,last_error='',updated_at=? WHERE local_order_id=?", (status,status,json.dumps(result,ensure_ascii=False)[:12000],now_text(),int(local_order_id)))
     return status
@@ -1228,7 +1324,12 @@ async def toplex_check_command(update, context):
         await update.effective_message.reply_text("رقم الطلب غير صالح."); return
     try:
         status = await toplex_refresh_local_order(order_id)
-        await update.effective_message.reply_text(f"📦 حالة طلب المورد للطلب #{order_id}: {status}\nإذا أصبحت completed يمكنك اعتماد إكمال الطلب من لوحة الطلبات. إذا failed، ارفض الطلب من اللوحة لإرجاع رصيد المحفظة حسب النظام الحالي.")
+        if status in ("completed", "cancelled", "failed"):
+            await toplex_apply_local_status(order_id, "cancelled" if status in ("cancelled", "failed") else "completed", context.application)
+            local_text = "اكتمل الطلب محلياً تلقائياً" if status == "completed" else "تم إلغاء الطلب محلياً وإرجاع الرصيد المستحق تلقائياً"
+        else:
+            local_text = "الطلب ما زال قيد التنفيذ، وسيتم فحصه آلياً كل دقيقة"
+        await update.effective_message.reply_text(f"📦 حالة طلب المورد للطلب #{order_id}: {status}\n{local_text}.")
     except Exception as exc:
         await update.effective_message.reply_text(f"⚠️ تعذر تحديث حالة المورد: {str(exc)[:500]}")
 
@@ -3024,14 +3125,28 @@ def trader_offer_price(offer, user_id):
 
 
 def wallet_offer_price(offer, user_id, currency="DA"):
-    """Convert each subscriber's configured offer currency using the matching buy/sell rate."""
+    """Convert wallet prices and enforce the $1.90 minimum on every audio-app offer."""
     usd_source = _offer_usd_source_price(offer, user_id)
     da_price = Decimal(str(offer["price_baridi_trader"] if is_trader(user_id) else offer["price_baridi"]))
     if usd_source is not None:
-        return float(usd_source.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if str(currency).upper() == "USD" else int((usd_source * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-    if str(currency).upper() == "USD":
-        return float((da_price / usd_buy_rate()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-    return int(da_price)
+        result = float(usd_source.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if str(currency).upper() == "USD" else int((usd_source * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    elif str(currency).upper() == "USD":
+        result = float((da_price / usd_buy_rate()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    else:
+        result = int(da_price)
+    try:
+        game_id = int(offer["game_id"])
+    except Exception:
+        with db() as conn:
+            game_row = conn.execute("SELECT game_id FROM offers WHERE id=?", (int(offer["id"]),)).fetchone()
+        game_id = int(game_row["game_id"]) if game_row else 0
+    if game_id and toplex_audio_minimum_usd(game_id) is not None:
+        if str(currency).upper() == "USD":
+            result = max(float(result), 1.90)
+        else:
+            minimum_da = int((Decimal("1.90") * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            result = max(int(result), minimum_da)
+    return result
 
 
 def status_label(status):
@@ -4003,6 +4118,9 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
             margin = float(get_setting("toplex_trader_margin", "10") if is_trader(user_id) else get_setting("toplex_customer_margin", "20"))
             for tier in tiers:
                 total_usd = float(tier["total_price"]) * (1 + margin / 100)
+                audio_floor = toplex_audio_minimum_usd(game_id)
+                if audio_floor is not None:
+                    total_usd = max(total_usd, audio_floor)
                 total_da = int((Decimal(str(total_usd)) * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
                 buttons.append([InlineKeyboardButton(
                     f"{offer['name']} — {int(tier['quantity']):,} {supplier_product['unit_name'] or 'وحدة'} | {total_usd:.2f}$ / {total_da:,} DA",
@@ -4080,6 +4198,10 @@ async def open_offer(query, game_id, offer_id, platform=None, context=None, pric
     buttons = []
     da_price = wallet_offer_price(offer, user_id, "DA")
     usd_price = wallet_offer_price(offer, user_id, "USD")
+    audio_floor = toplex_audio_minimum_usd(game_id)
+    if audio_floor is not None:
+        usd_price = max(float(usd_price), audio_floor)
+        da_price = max(int(da_price), int((Decimal(str(audio_floor)) * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
     selected_quote = context.user_data.get("toplex_quote_for_order") if context is not None else None
     if selected_quote:
         with db() as conn:
@@ -4087,6 +4209,8 @@ async def open_offer(query, game_id, offer_id, platform=None, context=None, pric
         if selected_supplier and selected_quote.get("external_id") == selected_supplier["external_id"]:
             margin = float(get_setting("toplex_trader_margin", "10") if is_trader(user_id) else get_setting("toplex_customer_margin", "20"))
             selected_usd = float(selected_quote.get("total_price") or 0) * (1 + margin / 100)
+            if audio_floor is not None:
+                selected_usd = max(selected_usd, audio_floor)
             usd_price = round(selected_usd + 1e-9, 2)
             da_price = int((Decimal(str(selected_usd)) * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     if "qr_card_id" in offer.keys() and offer["qr_card_id"] is not None:
@@ -4117,7 +4241,7 @@ async def open_offer(query, game_id, offer_id, platform=None, context=None, pric
             [InlineKeyboardButton("🛒 عرض السلة", callback_data="cart_view")],
             [InlineKeyboardButton("🔙 رجوع للعروض", callback_data=f"recharge_select:{game_id}:{int(offer['recharge_method_id'])}:{platform or 'none'}")],
         ])
-    wallet_price = int(offer_price(offer, "baridi", user_id))
+    wallet_price = int(wallet_offer_price(offer, user_id, "DA"))
     buttons[0] = [InlineKeyboardButton(f"💰 الدفع من محفظة الدينار — {wallet_price} DA", callback_data=f"pay:{game_id}:{offer_id}:balance")]
     buttons[1] = [InlineKeyboardButton(f"💵 الدفع من محفظة الدولار — {usd_price:.2f} USD", callback_data=f"pay:{game_id}:{offer_id}:balance_usd")]
     if not is_snap_qr_game:
@@ -4461,6 +4585,17 @@ async def select_payment(
             price = int((Decimal(da_total) * Decimal("1.18")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)) if method == "flexy" else da_total
         context.user_data["_toplex_quote_used"] = dict(quote_data)
 
+    audio_floor = toplex_audio_minimum_usd(game_id)
+    if audio_floor is not None:
+        if currency == "USD":
+            price = max(float(price), audio_floor)
+        else:
+            floor_da = Decimal(str(audio_floor)) * usd_sell_rate()
+            if method == "flexy":
+                floor_da *= Decimal("1.18")
+            floor_value = int(floor_da.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            price = max(int(price), floor_value)
+
     if method in ("balance", "balance_usd", "trader_wallet"):
         wallet_col = "balance_usd" if currency == "USD" else "balance"
         with db() as conn:
@@ -4719,8 +4854,12 @@ async def create_wallet_order(message, context, player_id, user=None):
             supplier_result = await toplex_submit_local_order(order_id)
             if supplier_result:
                 supplier_state = str(supplier_result.get("status", "pending")).lower()
-                if supplier_state == "failed":
-                    supplier_notice = "\n⚠️ المورد رفض الطلب. الإدارة ستراجع الحالة قبل أي إعادة إرسال."
+                if supplier_state in ("completed", "cancelled", "failed"):
+                    await toplex_apply_local_status(order_id, "completed" if supplier_state == "completed" else "cancelled", context.application)
+                if supplier_state in ("cancelled", "failed"):
+                    supplier_notice = "\n🚫 المورد ألغى الطلب؛ تمت معالجة الإلغاء وإرجاع رصيد المحفظة المستحق تلقائياً."
+                elif supplier_state == "completed":
+                    supplier_notice = "\n🎉 المورد أكمل طلبك مباشرةً."
                 else:
                     supplier_notice = "\n🚀 تم إرسال طلبك تلقائياً إلى المورد بنجاح."
                 if ADMIN_ID:
