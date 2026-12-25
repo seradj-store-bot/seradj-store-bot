@@ -3339,12 +3339,15 @@ def parse_datetime(value):
 
 
 def offer_price(offer, method, user_id):
-    """Return the subscriber's payable DA price; USD-priced offers use the sell rate."""
-    usd_source = _offer_usd_source_price(offer, user_id) if "_offer_usd_source_price" in globals() else None
+    """Return the payable DA price; use the DA field when set, otherwise convert USD."""
     trader = is_trader(user_id)
-    da_base = (usd_source * usd_sell_rate()) if usd_source is not None else Decimal(str(offer["price_baridi_trader"] if trader else offer["price_baridi"]))
+    da_key = "price_baridi_trader" if trader else "price_baridi"
+    da_price = Decimal(str(offer[da_key] or 0))
+    usd_source = _offer_usd_source_price(offer, user_id) if "_offer_usd_source_price" in globals() else None
+    da_base = da_price if da_price > 0 else ((usd_source or Decimal("0")) * usd_sell_rate())
     if method == "baridi":
         return int(da_base.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    # Flexy remains automatically calculated from the DA base price (+18%).
     return int((da_base * Decimal("1.18")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
@@ -3373,49 +3376,46 @@ def usd_buy_rate():
 
 
 def _offer_usd_source_price(offer, user_id):
-    """Return USD source price only when the matching DZD source price is unset.
-
-    DZD prices take precedence whenever configured. This prevents an old USD
-    override from silently replacing a newly entered customer/trader DZD price.
-    To make a USD-denominated offer, its matching DZD base price is set to zero
-    by the USD-price editor below.
-    """
+    """Return the independently configured USD price for this customer/trader."""
     try:
         trader = is_trader(user_id)
         key = "price_usd_trader" if trader else "price_usd"
-        da_key = "price_baridi_trader" if trader else "price_baridi"
-        da_value = Decimal(str(offer[da_key] or 0)) if da_key in offer.keys() else Decimal("0")
         value = Decimal(str(offer[key] or 0)) if key in offer.keys() else Decimal("0")
-        if da_value > 0:
-            return None
         return value if value.is_finite() and value > 0 else None
     except Exception:
         return None
 
 
 def trader_offer_price(offer, user_id):
-    """Trader's configured wallet price; USD source prices are converted to DA at sell rate."""
+    """Return trader price in their wallet currency, preferring its matching field."""
     usd_source = _offer_usd_source_price(offer, user_id)
+    da_price = Decimal(str(offer["price_baridi_trader"] or 0))
     if trader_wallet_currency(user_id) == "USD":
         if usd_source is not None:
             return float(usd_source.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-        da_price = Decimal(str(offer["price_baridi_trader"] or 0))
         return float((da_price / usd_buy_rate()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    if da_price > 0:
+        return int(da_price)
     if usd_source is not None:
         return int((usd_source * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-    return int(Decimal(str(offer["price_baridi_trader"] or 0)))
+    return 0
 
 
 def wallet_offer_price(offer, user_id, currency="DA"):
-    """Convert wallet prices and enforce the $1.90 minimum on every audio-app offer."""
+    """Use the matching DA/USD offer price independently; convert only if missing."""
+    trader = is_trader(user_id)
+    da_key = "price_baridi_trader" if trader else "price_baridi"
+    da_price = Decimal(str(offer[da_key] or 0))
     usd_source = _offer_usd_source_price(offer, user_id)
-    da_price = Decimal(str(offer["price_baridi_trader"] if is_trader(user_id) else offer["price_baridi"]))
-    if usd_source is not None:
-        result = float(usd_source.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if str(currency).upper() == "USD" else int((usd_source * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-    elif str(currency).upper() == "USD":
-        result = float((da_price / usd_buy_rate()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-    else:
+    if str(currency).upper() == "USD":
+        if usd_source is not None:
+            result = float(usd_source.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        else:
+            result = float((da_price / usd_buy_rate()).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    elif da_price > 0:
         result = int(da_price)
+    else:
+        result = int(((usd_source or Decimal("0")) * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     try:
         game_id = int(offer["game_id"])
     except Exception:
@@ -8390,7 +8390,7 @@ async def callback_handler(update, context):
         await query.message.reply_text(
             f"💵 سعر الدولار للـ{who} في {offer['name']} حاليًا: {offer['current_price']} USD\n"
             "أرسل السعر الجديد بالدولار (0 لإلغاء السعر بالدولار).\n"
-            "عند عرض السعر بالدينار يُضرب في سعر بيع الدولار.",
+            "هذا السعر مستقل عن سعر DA؛ كل محفظة تستعمل سعرها المحدد، والتحويل يكون فقط إذا كان سعر العملة المقابلة غير مضبوط.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 الرجوع إلى قائمة الأسعار", callback_data=f"edit_offer:{offer_id}")]])
         )
         return
@@ -12939,7 +12939,7 @@ async def text_handler(update, context):
             context.user_data.pop("pending_offer_usd_column", None)
             panel_text, panel_markup = build_admin_offer_price_panel(int(offer_id))
             await message.reply_text(
-                f"✅ تم حفظ سعر الدولار {new_price} USD للعرض {offer_name['name'] if offer_name else ''}. سعر الدينار المقابل يُحسب تلقائيًا بسعر بيع الدولار.\n\n{panel_text or ''}",
+                f"✅ تم حفظ سعر الدولار {new_price} USD للعرض {offer_name['name'] if offer_name else ''}. سعر DA بقي كما هو دون تغيير.\n\n{panel_text or ''}",
                 reply_markup=panel_markup or admin_keyboard()
             )
             return
