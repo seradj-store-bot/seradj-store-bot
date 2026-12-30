@@ -5423,12 +5423,18 @@ async def photo_handler(update, context):
             return
         key = f"shipping_receipts:{receipt_order_id}"
         ids = context.user_data.setdefault(key, [])
-        fid = message.photo[-1].file_id
-        if fid not in ids:
-            ids.append(fid)
-        await asyncio.sleep(1.3)  # collect all images from a Telegram album
+        is_video = bool(message.video)
+        fid = message.video.file_id if is_video else message.photo[-1].file_id if message.photo else ""
+        if not fid:
+            await message.reply_text("📷 أرسل صورة أو فيديو كإثبات للشحن.")
+            return
+        stored_fid = f"video:{fid}" if is_video else fid
+        if stored_fid not in ids:
+            ids.append(stored_fid)
+        if not is_video:
+            await asyncio.sleep(1.3)  # collect all images from a Telegram album
         current_album = context.user_data.get(key, [])
-        if not current_album or current_album[-1] != fid:
+        if not current_album or current_album[-1] != stored_fid:
             return
         receipt_ids = list(context.user_data.get(key, []))[:10]
         context.user_data[f"order_receipt_photos:{receipt_order_id}"] = receipt_ids
@@ -5499,12 +5505,17 @@ async def photo_handler(update, context):
                 await message.reply_text("⛔ الطلب غير مستلم أو تمت معالجته؛ لا يمكن إرفاق وصل له."); return
         key = f"shipping_receipts:{receipt_order_id}"
         ids = context.user_data.setdefault(key, [])
-        fid = message.photo[-1].file_id
-        if fid not in ids:
-            ids.append(fid)
-        await asyncio.sleep(1.3)
+        is_video = bool(message.video)
+        fid = message.video.file_id if is_video else message.photo[-1].file_id if message.photo else ""
+        if not fid:
+            await message.reply_text("📷 أرسل صورة أو فيديو كإثبات للشحن."); return
+        stored_fid = f"video:{fid}" if is_video else fid
+        if stored_fid not in ids:
+            ids.append(stored_fid)
+        if not is_video:
+            await asyncio.sleep(1.3)
         current_album = context.user_data.get(key, [])
-        if not current_album or current_album[-1] != fid:
+        if not current_album or current_album[-1] != stored_fid:
             return
         receipt_ids = list(context.user_data.get(key, []))[:10]
         context.user_data[f"order_receipt_photos:{receipt_order_id}"] = receipt_ids
@@ -5748,7 +5759,8 @@ async def show_my_orders(update, context):
         orders = conn.execute(
             """
             SELECT id, game_id, offer_id, player_id,
-                   payment_method, price, currency, status, created_at
+                   payment_method, price, currency, status, created_at,
+                   shipping_receipt_file_id, shipping_receipt_file_ids, completion_message
             FROM orders
             WHERE user_id = ?
             ORDER BY id DESC
@@ -5791,6 +5803,7 @@ async def show_my_orders(update, context):
             f"💰 السعر: {format_order_amount(order['price'], order['currency'])}\n"
             f"📌 الحالة: {status_label(order['status'])}\n"
             f"🕒 التاريخ: {order['created_at']}\n"
+            + (f"\n📝 <b>رسالة فريق الشحن:</b>\n{html.escape(str(order['completion_message']))}\n" if order["completion_message"] else "")
         )
 
     lines.append("\nاستعمل القائمة الرئيسية للرجوع إلى المتجر.")
@@ -5803,6 +5816,35 @@ async def show_my_orders(update, context):
         await target_message.reply_text(
             "\n".join(lines), parse_mode="HTML", reply_markup=main_keyboard(user_id)
         )
+
+    # Show saved shipping proof attachments in the customer's private order history.
+    for order in orders:
+        try:
+            proof_ids = json.loads(order["shipping_receipt_file_ids"] or "[]")
+        except Exception:
+            proof_ids = []
+        if not proof_ids and order["shipping_receipt_file_id"]:
+            proof_ids = [order["shipping_receipt_file_id"]]
+        if not proof_ids:
+            continue
+        await target_message.reply_text(f"📎 إثبات الشحن للطلب #{order['id']}:")
+        for proof in proof_ids[:10]:
+            if isinstance(proof, dict):
+                kind, fid = proof.get("type", "photo"), proof.get("file_id", "")
+            else:
+                raw = str(proof)
+                if raw.startswith("video:"):
+                    kind, fid = "video", raw[6:]
+                elif raw.startswith("photo:"):
+                    kind, fid = "photo", raw[6:]
+                else:
+                    kind, fid = "photo", raw
+            if not fid:
+                continue
+            if kind == "video":
+                await context.bot.send_video(chat_id=user_id, video=fid)
+            else:
+                await context.bot.send_photo(chat_id=user_id, photo=fid)
 
 
 async def show_points_shop(message, user_id):
@@ -10170,13 +10212,31 @@ async def callback_handler(update, context):
                 if not receipt_file_ids:
                     receipt_file_id = context.user_data.pop(f"order_receipt_photo:{order_id}", None) or order["shipping_receipt_file_id"]
                     receipt_file_ids = [receipt_file_id] if receipt_file_id else []
-                if len(receipt_file_ids) > 1:
-                    media = [InputMediaPhoto(media=fid, caption=customer_notice if i == 0 else None) for i, fid in enumerate(receipt_file_ids[:10])]
-                    await context.bot.send_media_group(chat_id=customer_id, media=media)
-                    await context.bot.send_message(chat_id=customer_id, text="🚀 شكراً لثقتك في SERADJ STORE!", reply_markup=cta_markup or main_keyboard(customer_id))
-                elif receipt_file_ids:
-                    await context.bot.send_photo(chat_id=customer_id, photo=receipt_file_ids[0], caption=customer_notice,
-                                                 reply_markup=cta_markup or main_keyboard(customer_id))
+                if receipt_file_ids:
+                    first_proof = True
+                    for proof in receipt_file_ids[:10]:
+                        if isinstance(proof, dict):
+                            proof_type, proof_id = proof.get("type", "photo"), proof.get("file_id", "")
+                        else:
+                            raw_proof = str(proof)
+                            if raw_proof.startswith("video:"):
+                                proof_type, proof_id = "video", raw_proof[6:]
+                            elif raw_proof.startswith("photo:"):
+                                proof_type, proof_id = "photo", raw_proof[6:]
+                            else:
+                                proof_type, proof_id = "photo", raw_proof
+                        if not proof_id:
+                            continue
+                        caption = customer_notice if first_proof else None
+                        if proof_type == "video":
+                            await context.bot.send_video(chat_id=customer_id, video=proof_id, caption=caption)
+                        else:
+                            await context.bot.send_photo(chat_id=customer_id, photo=proof_id, caption=caption)
+                        first_proof = False
+                    if first_proof:
+                        await context.bot.send_message(chat_id=customer_id, text=customer_notice, reply_markup=cta_markup or main_keyboard(customer_id))
+                    else:
+                        await context.bot.send_message(chat_id=customer_id, text="🚀 شكراً لثقتك في SERADJ STORE!", reply_markup=cta_markup or main_keyboard(customer_id))
                 else:
                     await context.bot.send_message(chat_id=customer_id, text=customer_notice,
                                                    reply_markup=cta_markup or main_keyboard(customer_id))
