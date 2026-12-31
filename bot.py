@@ -2950,6 +2950,8 @@ def customer_inline_menu(user_id):
     ]
     if not is_trader(user_id):
         rows.append([InlineKeyboardButton(tr(user_id, "upgrade"), callback_data="home:upgrade")])
+    elif not is_admin(user_id):
+        rows.append([InlineKeyboardButton("⚙️ إعدادات التاجر", callback_data="home:trader_settings")])
     # Admin-only panels are deliberately kept as the final menu entries.
     if is_admin(user_id):
         rows.append([InlineKeyboardButton(tr(user_id, "dashboard"), callback_data="home:admin")])
@@ -3821,6 +3823,26 @@ def is_trader(user_id):
     with db() as conn:
         row = conn.execute("SELECT account_type FROM users WHERE user_id = ?", (user_id,)).fetchone()
     return bool(row and row["account_type"] == "trader")
+
+
+def trader_spoiler_enabled(user_id):
+    """Whether this trader chose to hide wholesale prices behind Telegram Spoiler."""
+    return is_trader(user_id) and get_setting(f"trader_spoiler_{int(user_id)}", "0") == "1"
+
+
+def trader_settings_panel(user_id):
+    enabled = trader_spoiler_enabled(user_id)
+    status = "مفعّلة 🔒" if enabled else "متوقفة 👁️"
+    label = "إطفاء إخفاء الأسعار" if enabled else "تشغيل إخفاء الأسعار"
+    return (
+        f"⚙️ إعدادات التاجر\\n\\n"
+        f"🔒 إخفاء أسعار الجملة: {status}\\n\\n"
+        "عند التشغيل، تظهر أسعارك مخفية بخاصية Spoiler ويمكنك الضغط عليها لإظهارها. "
+        "هذا الإعداد خاص بحسابك ولا يؤثر على بقية التجار أو أسعار الزبائن."
+    ), InlineKeyboardMarkup([
+        [InlineKeyboardButton(label, callback_data="trader_spoiler_off" if enabled else "trader_spoiler_on")],
+        [InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="home:main")],
+    ])
 
 
 def points_enabled(user_id):
@@ -4904,6 +4926,8 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
         return
 
     buttons = []
+    spoiler_enabled = trader_spoiler_enabled(user_id)
+    spoiler_price_lines = []
 
     for offer in offers:
         with db() as conn:
@@ -4920,8 +4944,17 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
                 if audio_floor is not None:
                     total_usd = max(total_usd, audio_floor)
                 total_da = int((Decimal(str(total_usd)) * usd_sell_rate()).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                tier_label = f"{int(tier['quantity']):,} {supplier_product['unit_name'] or 'وحدة'}"
+                if spoiler_enabled:
+                    spoiler_price_lines.append(
+                        f"{html.escape(str(offer['name']))} — {html.escape(tier_label)}: "
+                        f"<tg-spoiler>{total_usd:.2f} USD / {total_da:,} DA</tg-spoiler>"
+                    )
+                    button_label = f"{offer['name']} — {tier_label}"
+                else:
+                    button_label = f"{offer['name']} — {tier_label} | {total_usd:.2f}$ / {total_da:,} DA"
                 buttons.append([InlineKeyboardButton(
-                    f"{offer['name']} — {int(tier['quantity']):,} {supplier_product['unit_name'] or 'وحدة'} | {total_usd:.2f}$ / {total_da:,} DA",
+                    button_label,
                     callback_data=f"tplexqty:{game_id}:{offer['id']}:{int(tier['quantity'])}:{platform or 'none'}",
                 )])
             if not tiers:
@@ -4932,8 +4965,16 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
         else:
             da_price = wallet_offer_price(offer, user_id, "DA")
             usd_price = wallet_offer_price(offer, user_id, "USD")
+            if spoiler_enabled:
+                spoiler_price_lines.append(
+                    f"{html.escape(str(offer['name']))}: "
+                    f"<tg-spoiler>{da_price:,} DA / {usd_price:.2f} USD</tg-spoiler>"
+                )
+                button_label = str(offer["name"])
+            else:
+                button_label = f"{offer['name']} | 💰 {da_price} DA / 💵 {usd_price:.2f} USD"
             buttons.append([InlineKeyboardButton(
-                f"{offer['name']} | 💰 {da_price} DA / 💵 {usd_price:.2f} USD",
+                button_label,
                 callback_data=f"offer:{game_id}:{offer['id']}:{platform or 'none'}:wallet_da",
             )])
 
@@ -4960,11 +5001,18 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
         )
     ])
 
-    await edit_query_message(query, 
-        f"{game['emoji']} {game['name']}\n\n"
-        f"{description + chr(10) + chr(10) if description else ''}"
-        + ("اختر العرض المناسب من عروض Snapchat+ المتاحة.\n" if is_snap_qr_game else f"📱 الجهاز: {'Android' if platform == 'android' else 'iPhone (iOS)' if platform == 'ios' else 'غير مطلوب'}\n" + ("اختر طريقة عرض الأسعار من الأزرار أعلاه؛ ستظهر أسعار الطريقة المختارة فقط.\n" if price_mode == "choose" else "اختر العرض المناسب من الأسعار المعروضة فقط.\n"))
-        + f"الأسعار حسب فئتك ({'تاجر' if is_trader(user_id) else 'زبون عادي'}).",
+    message_text = (
+        f"{html.escape(str(game['emoji'] or '🎮'))} {html.escape(str(game['name'] or ''))}\\n\\n"
+        f"{html.escape(description) + chr(10) + chr(10) if description else ''}"
+        + ("اختر العرض المناسب من عروض Snapchat+ المتاحة.\\n" if is_snap_qr_game else f"📱 الجهاز: {'Android' if platform == 'android' else 'iPhone (iOS)' if platform == 'ios' else 'غير مطلوب'}\\n" + ("اختر طريقة عرض الأسعار من الأزرار أعلاه؛ ستظهر أسعار الطريقة المختارة فقط.\\n" if price_mode == "choose" else "اختر العرض المناسب من الأسعار المعروضة فقط.\\n"))
+        + f"الأسعار حسب فئتك ({'تاجر' if is_trader(user_id) else 'زبون عادي'})."
+    )
+    if spoiler_enabled and spoiler_price_lines:
+        message_text += "\\n\\n💰 أسعارك (اضغط على السعر لإظهاره):\\n" + "\\n".join(spoiler_price_lines)
+    await edit_query_message(
+        query,
+        message_text,
+        parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
@@ -7844,6 +7892,24 @@ async def callback_handler(update, context):
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(tr(user_id, "back"), callback_data="home:main")]])
             )
             return
+        if action == "trader_settings":
+            if not is_trader(user_id) or is_admin(user_id):
+                await query.answer("هذه الإعدادات متاحة لحسابات التجار فقط.", show_alert=True)
+                return
+            panel_text, panel_markup = trader_settings_panel(user_id)
+            await edit_query_message(query, panel_text, reply_markup=panel_markup)
+            return
+
+    if data in ("trader_spoiler_on", "trader_spoiler_off"):
+        if not is_trader(user_id) or is_admin(user_id):
+            await query.answer("هذه الإعدادات متاحة لحسابات التجار فقط.", show_alert=True)
+            return
+        enabled = data == "trader_spoiler_on"
+        set_setting(f"trader_spoiler_{int(user_id)}", "1" if enabled else "0")
+        panel_text, panel_markup = trader_settings_panel(user_id)
+        await query.answer("تم تشغيل إخفاء الأسعار 🔒" if enabled else "تم إظهار الأسعار بشكل عادي 👁️")
+        await edit_query_message(query, panel_text, reply_markup=panel_markup)
+        return
 
     # Paginated trader history navigation.
     if data == "history:noop":
