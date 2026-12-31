@@ -764,6 +764,87 @@ def init_partner_api_tables():
         """)
 
 
+def init_assistant_stats_tables():
+    """Create resettable assistant completion statistics without touching orders."""
+    with db() as conn:
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS assistant_completion_events (
+            order_id INTEGER PRIMARY KEY,
+            assistant_id INTEGER NOT NULL,
+            assistant_name TEXT NOT NULL DEFAULT '',
+            completed_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_assistant_completion_time
+            ON assistant_completion_events(completed_at);
+        CREATE TABLE IF NOT EXISTS assistant_stats_control (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            reset_at TEXT NOT NULL DEFAULT ''
+        );
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO assistant_stats_control(id, reset_at) VALUES(1, ?)",
+            (now_text(),),
+        )
+
+
+def assistant_stats_text():
+    with db() as conn:
+        control = conn.execute(
+            "SELECT reset_at FROM assistant_stats_control WHERE id=1"
+        ).fetchone()
+        reset_at = str(control["reset_at"] or "") if control else ""
+        rows = conn.execute("""
+            SELECT assistant_id,
+                   MAX(assistant_name) AS assistant_name,
+                   COUNT(*) AS completed_count
+            FROM assistant_completion_events
+            WHERE completed_at >= ?
+            GROUP BY assistant_id
+            ORDER BY completed_count DESC, assistant_name COLLATE NOCASE
+        """, (reset_at,)).fetchall()
+        total = sum(int(row["completed_count"] or 0) for row in rows)
+    if not rows:
+        body = "مازال ما كاين حتى طلب مكتمل من طرف المساعدين منذ آخر تصفير."
+    else:
+        body = "\\n".join(
+            f"{index}. {row['assistant_name'] or 'مساعد'} — {int(row['completed_count'])} طلب"
+            for index, row in enumerate(rows, 1)
+        )
+    return (
+        "👨‍💻 إحصائيات المساعدين\\n\\n"
+        f"📦 مجموع الطلبات المكتملة: {total}\\n\\n"
+        f"{body}\\n\\n"
+        f"🕒 بداية الحساب الحالي: {reset_at or 'غير محددة'}\\n"
+        "🔒 هذه الإحصائيات تظهر لمالك المتجر فقط."
+    )
+
+
+async def assistant_stats_command(update, context):
+    if not update.effective_user or not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ هذا الأمر خاص بمالك المتجر.")
+        return
+    await update.effective_message.reply_text(
+        assistant_stats_text(),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 تصفير الإحصائيات", callback_data="assistant_stats_reset:ask")]
+        ]),
+    )
+
+
+async def assistant_stats_reset_command(update, context):
+    if not update.effective_user or not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ هذا الأمر خاص بمالك المتجر.")
+        return
+    await update.effective_message.reply_text(
+        "⚠️ هل تريد تصفير إحصائيات المساعدين؟\\n"
+        "سيبدأ العد من 0، مع الاحتفاظ بسجل الطلبات القديم دون حذفه.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ نعم، صفّر الإحصائيات", callback_data="assistant_stats_reset:confirm")],
+            [InlineKeyboardButton("❌ إلغاء", callback_data="assistant_stats_reset:cancel")],
+        ]),
+    )
+
+
 def partner_api_key_hash(key):
     return hashlib.sha256(str(key).encode("utf-8")).hexdigest()
 
@@ -1390,7 +1471,8 @@ ADMIN_SUBMENUS = {
         ["🔙 لوحة الإدارة"],
     ],
     "📊 التقارير والصيانة": [
-        ["📊 الإحصائيات", "🧹 تصفير الحسابات والطلبات"],
+        ["📊 الإحصائيات", "👨‍💻 إحصائيات المساعدين"],
+        ["🧹 تصفير الحسابات والطلبات"],
         ["🗑️ حذف جميع الطلبات"],
         ["🔙 لوحة الإدارة"],
     ],
@@ -7082,6 +7164,39 @@ async def callback_handler(update, context):
     # a group/admin terminal order action is normalized to status:... below.
     group_order_terminal_action = False
 
+    if data.startswith("assistant_stats_reset:"):
+        if not is_admin(user_id):
+            await query.answer("هذا الإجراء خاص بمالك المتجر.", show_alert=True)
+            return
+        action = data.split(":", 1)[1]
+        if action == "ask":
+            await query.answer()
+            await edit_query_message(
+                query,
+                "⚠️ هل تريد تصفير إحصائيات المساعدين؟\\n"
+                "سيبدأ العد من 0، مع الاحتفاظ بسجل الطلبات القديم دون حذفه.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ نعم، صفّر الإحصائيات", callback_data="assistant_stats_reset:confirm")],
+                    [InlineKeyboardButton("❌ إلغاء", callback_data="assistant_stats_reset:cancel")],
+                ]),
+            )
+            return
+        if action == "confirm":
+            with db() as conn:
+                conn.execute(
+                    "UPDATE assistant_stats_control SET reset_at=? WHERE id=1",
+                    (now_text(),),
+                )
+            await query.answer("تم تصفير الإحصائيات.")
+            await edit_query_message(
+                query,
+                "✅ تم تصفير إحصائيات المساعدين. الحساب الجديد يبدأ من 0، وسجل الطلبات القديم محفوظ.",
+            )
+        else:
+            await query.answer("تم الإلغاء.")
+            await edit_query_message(query, assistant_stats_text())
+        return
+
     if data.startswith("aito:"):
         if not is_admin(user_id): await query.answer("هذا القسم خاص بالإدارة.",show_alert=True); return
         parts=data.split(":"); action=parts[1] if len(parts)>1 else "home"
@@ -10545,6 +10660,21 @@ async def callback_handler(update, context):
                 credential_row = conn.execute("SELECT player_id FROM orders WHERE id = ?", (order_id,)).fetchone()
                 if credential_row and str(credential_row["player_id"] or "").startswith("LOGIN EMAIL:"):
                     conn.execute("UPDATE orders SET player_id = '[تم حذف بيانات الدخول بعد المعالجة]' WHERE id = ?", (order_id,))
+            # Count only the first successful completion performed from a work group.
+            # The primary key on order_id prevents duplicate counting on retries.
+            if (
+                new_status == "completed"
+                and order["status"] != "completed"
+                and query.message.chat.type in ("group", "supergroup")
+                and int(user_id) != int(ADMIN_ID)
+            ):
+                assistant_name = (query.from_user.full_name or query.from_user.username or f"مساعد {user_id}").strip()
+                conn.execute(
+                    """INSERT OR IGNORE INTO assistant_completion_events
+                       (order_id, assistant_id, assistant_name, completed_at)
+                       VALUES(?,?,?,?)""",
+                    (order_id, user_id, assistant_name, now_text()),
+                )
             conn.execute("UPDATE orders SET status = ? WHERE id = ?", (new_status, order_id))
 
         if supplier_linked and new_status == "processing":
@@ -14389,6 +14519,15 @@ async def text_handler(update, context):
             await show_pending_deposits(message, page=0)
             return
 
+        if text == "👨‍💻 إحصائيات المساعدين":
+            await message.reply_text(
+                assistant_stats_text(),
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄 تصفير الإحصائيات", callback_data="assistant_stats_reset:ask")]
+                ]),
+            )
+            return
+
         if text == "📊 الإحصائيات":
             await message.reply_text(
                 "📊 إحصائيات المتجر:",
@@ -14589,6 +14728,7 @@ def main():
     init_toplex_tables()
     init_aitoolify_tables()
     init_partner_api_tables()
+    init_assistant_stats_tables()
 
     # إنشاء التطبيق
     # Give Telegram API requests more time and keep retrying during temporary
@@ -14624,6 +14764,8 @@ def main():
     app.add_handler(CommandHandler("api", api_help_command))
     app.add_handler(CommandHandler("apigen", api_generate_key_command))
     app.add_handler(CommandHandler("apirevoke", api_revoke_key_command))
+    app.add_handler(CommandHandler("assistants", assistant_stats_command))
+    app.add_handler(CommandHandler("assistantsreset", assistant_stats_reset_command))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("myid", myid))
     app.add_handler(CommandHandler("id", myid))
