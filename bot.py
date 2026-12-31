@@ -5002,13 +5002,13 @@ async def open_game(query, game_id, platform=None, recharge_method_id=None, pric
     ])
 
     message_text = (
-        f"{html.escape(str(game['emoji'] or '🎮'))} {html.escape(str(game['name'] or ''))}\\n\\n"
+        f"{html.escape(str(game['emoji'] or '🎮'))} {html.escape(str(game['name'] or ''))}\n\n"
         f"{html.escape(description) + chr(10) + chr(10) if description else ''}"
-        + ("اختر العرض المناسب من عروض Snapchat+ المتاحة.\\n" if is_snap_qr_game else f"📱 الجهاز: {'Android' if platform == 'android' else 'iPhone (iOS)' if platform == 'ios' else 'غير مطلوب'}\\n" + ("اختر طريقة عرض الأسعار من الأزرار أعلاه؛ ستظهر أسعار الطريقة المختارة فقط.\\n" if price_mode == "choose" else "اختر العرض المناسب من الأسعار المعروضة فقط.\\n"))
+        + ("اختر العرض المناسب من عروض Snapchat+ المتاحة.\n" if is_snap_qr_game else f"📱 الجهاز: {'Android' if platform == 'android' else 'iPhone (iOS)' if platform == 'ios' else 'غير مطلوب'}\n" + ("اختر طريقة عرض الأسعار من الأزرار أعلاه؛ ستظهر أسعار الطريقة المختارة فقط.\n" if price_mode == "choose" else "اختر العرض المناسب من الأسعار المعروضة فقط.\n"))
         + f"الأسعار حسب فئتك ({'تاجر' if is_trader(user_id) else 'زبون عادي'})."
     )
     if spoiler_enabled and spoiler_price_lines:
-        message_text += "\\n\\n💰 أسعارك (اضغط على السعر لإظهاره):\\n" + "\\n".join(spoiler_price_lines)
+        message_text += "\n\n💰 أسعارك (اضغط على السعر لإظهاره):\n" + "\n".join(spoiler_price_lines)
     await edit_query_message(
         query,
         message_text,
