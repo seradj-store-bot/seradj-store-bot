@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 import asyncio
 import base64
 import secrets
+import hashlib
+import hmac
 import threading
 import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,6 +53,8 @@ PUBLIC_BASE_URL = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
 QR_WEB_PORT = int(os.getenv("QR_WEB_PORT", os.getenv("PORT", "8080")))
 QR_MEDIA_DIR = os.getenv("QR_MEDIA_DIR", "qr_card_media")
 QR_WEB_SERVER = None
+API_APPLICATION = None
+API_EVENT_LOOP = None
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = os.getenv("DB_PATH", "seradj_store.db")
 WHATSAPP_NUMBER = os.getenv("WHATSAPP_NUMBER", "213671629818")
@@ -729,6 +733,414 @@ def _qr_card_page(token):
 <script>let pendingCodeRow=null;document.addEventListener('contextmenu',function(e){{if(e.target.closest('.video-frame'))e.preventDefault()}});document.addEventListener('dragstart',function(e){{if(e.target.closest('.video-frame'))e.preventDefault()}});function askReveal(btn){{pendingCodeRow=btn.closest('.code-row');document.getElementById('code-confirm').classList.add('show')}}function cancelReveal(){{pendingCodeRow=null;document.getElementById('code-confirm').classList.remove('show')}}async function confirmReveal(){{if(!pendingCodeRow)return;const row=pendingCodeRow,btn=row.querySelector('.reveal-button');btn.disabled=true;btn.textContent='جارٍ التحقق...';try{{const response=await fetch('/qr-reveal/'+encodeURIComponent(window.location.pathname.split('/').pop())+'/'+row.dataset.codeIndex,{{method:'POST',cache:'no-store',headers:{{'X-Requested-With':'SERADJ-QR'}}}});if(!response.ok)throw new Error('reveal failed');const data=await response.json();if(!data||typeof data.code!=='string'||!data.code)throw new Error('invalid response');row.querySelector('.code-value').textContent=data.code;row.querySelector('.revealed-code').hidden=false;btn.hidden=true;document.getElementById('code-confirm').classList.remove('show');pendingCodeRow=null}}catch(e){{btn.disabled=false;btn.textContent='اضغط لرؤية الكود';alert('تعذر إظهار الكود. حدّث الصفحة وحاول مجدداً.')}}}}async function copyCode(btn){{const row=btn.closest('.code-row'),value=row.querySelector('.code-value').textContent;const done=()=>{{const old=btn.textContent;btn.textContent='تم النسخ ✓';setTimeout(()=>btn.textContent=old,1800)}};try{{if(navigator.clipboard&&window.isSecureContext){{await navigator.clipboard.writeText(value)}}else{{const temp=document.createElement('textarea');temp.value=value;temp.style.position='fixed';temp.style.opacity='0';document.body.appendChild(temp);temp.select();const ok=document.execCommand('copy');temp.remove();if(!ok)throw new Error('copy failed')}}done()}}catch(e){{btn.textContent='تعذر النسخ'}}}}</script></body></html>'''
 
 
+
+# =========================
+# SERADJ STORE Partner API
+# =========================
+
+def init_partner_api_tables():
+    """Additive-only API tables. Existing users, balances and orders are untouched."""
+    with db() as conn:
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS partner_api_keys (
+            merchant_id INTEGER PRIMARY KEY,
+            key_hash TEXT NOT NULL,
+            key_prefix TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT '',
+            last_used_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS partner_api_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            merchant_id INTEGER NOT NULL,
+            order_id INTEGER NOT NULL UNIQUE,
+            idempotency_key TEXT NOT NULL,
+            customer_reference TEXT DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            UNIQUE(merchant_id, idempotency_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_partner_api_orders_merchant
+            ON partner_api_orders(merchant_id, order_id);
+        """)
+
+
+def partner_api_key_hash(key):
+    return hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+
+
+def partner_api_create_key(merchant_id):
+    """Return a new one-time secret and invalidate the merchant's previous key."""
+    secret = "ss_live_" + secrets.token_urlsafe(32)
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO partner_api_keys(merchant_id,key_hash,key_prefix,active,created_at,last_used_at)
+            VALUES(?,?,?,?,?, '')
+            ON CONFLICT(merchant_id) DO UPDATE SET
+                key_hash=excluded.key_hash,
+                key_prefix=excluded.key_prefix,
+                active=1,
+                created_at=excluded.created_at,
+                last_used_at=''
+        """, (int(merchant_id), partner_api_key_hash(secret), secret[:14], 1, now_text()))
+    return secret
+
+
+def partner_api_revoke_key(merchant_id):
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE partner_api_keys SET active=0 WHERE merchant_id=? AND active=1",
+            (int(merchant_id),),
+        )
+    return cur.rowcount > 0
+
+
+def partner_api_auth(headers):
+    authorization = (headers.get("Authorization") or "").strip()
+    if not authorization.lower().startswith("bearer "):
+        return None
+    supplied = authorization[7:].strip()
+    if not supplied or len(supplied) > 160:
+        return None
+    digest = partner_api_key_hash(supplied)
+    with db() as conn:
+        row = conn.execute("""
+            SELECT k.merchant_id, k.key_hash, u.account_type, u.is_banned
+            FROM partner_api_keys k
+            JOIN users u ON u.user_id=k.merchant_id
+            WHERE k.active=1 AND k.key_prefix=?
+            LIMIT 1
+        """, (supplied[:14],)).fetchone()
+        if row and hmac.compare_digest(str(row["key_hash"]), digest) and row["account_type"] == "trader" and not int(row["is_banned"] or 0):
+            conn.execute("UPDATE partner_api_keys SET last_used_at=? WHERE merchant_id=?",
+                         (now_text(), int(row["merchant_id"])))
+            return int(row["merchant_id"])
+    return None
+
+
+def partner_api_json(handler, status, payload):
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    handler.send_response(int(status))
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def partner_api_catalog(merchant_id, currency="DA"):
+    currency = "USD" if str(currency).upper() == "USD" else "DA"
+    with db() as conn:
+        games = conn.execute(
+            "SELECT id,name,emoji,category FROM games WHERE active=1 ORDER BY id"
+        ).fetchall()
+        offers = conn.execute("""
+            SELECT o.*, g.name AS game_name
+            FROM offers o JOIN games g ON g.id=o.game_id
+            WHERE o.active=1 AND g.active=1
+            ORDER BY g.id, CASE WHEN COALESCE(o.sort_order,0)>0 THEN o.sort_order ELSE 1000000+o.id END, o.id
+        """).fetchall()
+    result = []
+    for game in games:
+        items = []
+        for offer in offers:
+            if int(offer["game_id"]) != int(game["id"]):
+                continue
+            price = wallet_offer_price(offer, merchant_id, currency)
+            items.append({
+                "offer_id": int(offer["id"]),
+                "name": str(offer["name"]),
+                "price": price,
+                "currency": currency,
+            })
+        if items:
+            result.append({
+                "game_id": int(game["id"]),
+                "name": str(game["name"]),
+                "emoji": str(game["emoji"] or "🎮"),
+                "category": str(game["category"] or ""),
+                "offers": items,
+            })
+    return result
+
+
+def partner_api_create_order(merchant_id, payload):
+    """Atomically debit the merchant's existing trader wallet and create a normal store order."""
+    if not store_is_open():
+        return 503, {"success": False, "error": "STORE_CLOSED"}
+    try:
+        offer_id = int(payload.get("offer_id"))
+    except (TypeError, ValueError):
+        return 400, {"success": False, "error": "INVALID_OFFER_ID"}
+    currency = str(payload.get("currency", "DA")).upper().strip()
+    if currency not in ("DA", "USD"):
+        return 400, {"success": False, "error": "INVALID_CURRENCY"}
+    player_id = str(payload.get("player_id", "") or "").strip()
+    if len(player_id) > 2000:
+        return 400, {"success": False, "error": "PLAYER_ID_TOO_LONG"}
+    idempotency_key = str(payload.get("idempotency_key", "") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,100}", idempotency_key):
+        return 400, {"success": False, "error": "IDEMPOTENCY_KEY_REQUIRED"}
+    customer_reference = str(payload.get("customer_reference", "") or "").strip()[:120]
+
+    with db() as conn:
+        offer = conn.execute("""
+            SELECT o.*, g.name AS game_name, g.active AS game_active,
+                   COALESCE(rm.method_type,g.recharge_method,'id') AS api_method_type
+            FROM offers o JOIN games g ON g.id=o.game_id
+            LEFT JOIN recharge_methods rm ON rm.id=o.recharge_method_id
+            WHERE o.id=? AND o.active=1 AND g.active=1
+        """, (offer_id,)).fetchone()
+    if not offer:
+        return 404, {"success": False, "error": "OFFER_NOT_FOUND"}
+
+    # Only standard ID/no-ID offers are accepted in this first API release.
+    # Account-login collection remains in the native Telegram checkout.
+    method_type = str(offer["api_method_type"] or "id").strip().lower()
+    if method_type in ("login", "account", "email", "custom"):
+        return 422, {"success": False, "error": "OFFER_REQUIRES_MANUAL_ACCOUNT_CHECKOUT"}
+    if method_type not in ("id", "none", "no_id"):
+        return 422, {"success": False, "error": "UNSUPPORTED_RECHARGE_METHOD"}
+    if method_type == "id" and not player_id:
+        return 400, {"success": False, "error": "PLAYER_ID_REQUIRED"}
+
+    price = wallet_offer_price(offer, merchant_id, currency)
+    try:
+        numeric_price = float(price)
+    except (TypeError, ValueError):
+        return 400, {"success": False, "error": "PRICE_UNAVAILABLE"}
+    if not (numeric_price > 0 and numeric_price < 100000000):
+        return 400, {"success": False, "error": "PRICE_UNAVAILABLE"}
+
+    wallet_col = "balance_usd" if currency == "USD" else "balance"
+    order_id = None
+    balance_after = None
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        previous = conn.execute("""
+            SELECT p.order_id, o.status, o.price, o.currency
+            FROM partner_api_orders p JOIN orders o ON o.id=p.order_id
+            WHERE p.merchant_id=? AND p.idempotency_key=?
+        """, (int(merchant_id), idempotency_key)).fetchone()
+        if previous:
+            conn.commit()
+            return 200, {
+                "success": True, "duplicate": True,
+                "order_id": int(previous["order_id"]),
+                "status": str(previous["status"]),
+                "price": float(previous["price"] or 0),
+                "currency": str(previous["currency"] or currency),
+            }
+
+        merchant = conn.execute(
+            f"SELECT {wallet_col} AS wallet, account_type, is_banned, full_name FROM users WHERE user_id=?",
+            (int(merchant_id),),
+        ).fetchone()
+        if not merchant or merchant["account_type"] != "trader" or int(merchant["is_banned"] or 0):
+            conn.rollback()
+            return 403, {"success": False, "error": "MERCHANT_NOT_ALLOWED"}
+        balance_before = float(merchant["wallet"] or 0)
+        if balance_before < numeric_price:
+            conn.rollback()
+            return 402, {
+                "success": False, "error": "INSUFFICIENT_BALANCE",
+                "required": numeric_price, "balance": balance_before, "currency": currency,
+            }
+        balance_after = balance_before - numeric_price
+        conn.execute(
+            f"UPDATE users SET {wallet_col}={wallet_col}-? WHERE user_id=?",
+            (numeric_price, int(merchant_id)),
+        )
+        cur = conn.execute("""
+            INSERT INTO orders(
+                user_id,game_id,offer_id,player_id,payment_method,price,currency,
+                status,created_at,points_used,platform,wallet_charged
+            ) VALUES(?,?,?,?,?,?,?,'pending',?,0,'',1)
+        """, (
+            int(merchant_id), int(offer["game_id"]), int(offer["id"]), player_id,
+            "Partner API", numeric_price, currency, now_text(),
+        ))
+        order_id = int(cur.lastrowid)
+        conn.execute("""
+            INSERT INTO partner_api_orders(merchant_id,order_id,idempotency_key,customer_reference,created_at)
+            VALUES(?,?,?,?,?)
+        """, (int(merchant_id), order_id, idempotency_key, customer_reference, now_text()))
+        conn.execute("""
+            INSERT INTO wallet_transactions(
+                user_id,currency,kind,amount,balance_before,balance_after,note,created_at
+            ) VALUES(?,?,?,?,?,?,?,?)
+        """, (
+            int(merchant_id), currency, "خصم طلب Partner API", numeric_price,
+            balance_before, balance_after,
+            f"طلب API #{order_id} | {offer['game_name']} - {offer['name']}",
+            now_text(),
+        ))
+        conn.commit()
+
+    # Send the new order into the same operational Telegram order groups as normal orders.
+    loop, application = API_EVENT_LOOP, API_APPLICATION
+    if loop is not None and application is not None and not loop.is_closed():
+        draft = {
+            "game_id": int(offer["game_id"]),
+            "game_name": str(offer["game_name"]),
+            "offer_name": str(offer["name"]),
+            "currency": currency,
+            "platform": "Partner API",
+            "supplier_quantity": 1,
+            "customer_reference": customer_reference,
+        }
+        merchant_name = str(merchant["full_name"] or f"تاجر API #{merchant_id}")
+        fake_user = SimpleNamespace(id=int(merchant_id), full_name=merchant_name)
+        coro = dispatch_order_to_group(
+            SimpleNamespace(bot=application.bot), order_id, fake_user, draft,
+            player_id, "Partner API", price, 0,
+        )
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        except Exception:
+            logger.exception("Could not schedule Partner API order dispatch #%s", order_id)
+
+    return 201, {
+        "success": True,
+        "order_id": order_id,
+        "status": "pending",
+        "price": numeric_price,
+        "currency": currency,
+        "balance": balance_after,
+        "customer_reference": customer_reference,
+    }
+
+
+def partner_api_order_status(merchant_id, order_id):
+    with db() as conn:
+        row = conn.execute("""
+            SELECT o.id,o.status,o.price,o.currency,o.created_at,o.completion_message,
+                   p.customer_reference
+            FROM partner_api_orders p JOIN orders o ON o.id=p.order_id
+            WHERE p.merchant_id=? AND o.id=?
+        """, (int(merchant_id), int(order_id))).fetchone()
+    if not row:
+        return None
+    return {
+        "order_id": int(row["id"]),
+        "status": str(row["status"]),
+        "price": float(row["price"] or 0),
+        "currency": str(row["currency"] or "DA"),
+        "created_at": str(row["created_at"] or ""),
+        "customer_reference": str(row["customer_reference"] or ""),
+        "completion_message": str(row["completion_message"] or ""),
+    }
+
+
+def partner_api_handle(handler, method, path):
+    """Return True if a /api/v1 request was handled."""
+    if not path.startswith("/api/v1/"):
+        return False
+    merchant_id = partner_api_auth(handler.headers)
+    if not merchant_id:
+        partner_api_json(handler, 401, {"success": False, "error": "UNAUTHORIZED"})
+        return True
+
+    if method == "GET" and path == "/api/v1/balance":
+        row = get_user_row(merchant_id)
+        partner_api_json(handler, 200, {
+            "success": True,
+            "balance": {"DA": float(row["balance"] or 0), "USD": float(row["balance_usd"] or 0)},
+        })
+        return True
+
+    if method == "GET" and path == "/api/v1/catalog":
+        from urllib.parse import urlsplit, parse_qs
+        query = parse_qs(urlsplit(handler.path).query)
+        currency = (query.get("currency", ["DA"])[0] or "DA").upper()
+        if currency not in ("DA", "USD"):
+            partner_api_json(handler, 400, {"success": False, "error": "INVALID_CURRENCY"})
+            return True
+        partner_api_json(handler, 200, {"success": True, "currency": currency, "games": partner_api_catalog(merchant_id, currency)})
+        return True
+
+    match = re.fullmatch(r"/api/v1/orders/([1-9][0-9]{0,11})", path)
+    if method == "GET" and match:
+        data = partner_api_order_status(merchant_id, int(match.group(1)))
+        if data is None:
+            partner_api_json(handler, 404, {"success": False, "error": "ORDER_NOT_FOUND"})
+        else:
+            partner_api_json(handler, 200, {"success": True, "order": data})
+        return True
+
+    if method == "POST" and path == "/api/v1/orders":
+        try:
+            length = int(handler.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 16384:
+            partner_api_json(handler, 413, {"success": False, "error": "INVALID_BODY_SIZE"})
+            return True
+        try:
+            raw = handler.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("JSON object required")
+        except Exception:
+            partner_api_json(handler, 400, {"success": False, "error": "INVALID_JSON"})
+            return True
+        status, result = partner_api_create_order(merchant_id, payload)
+        partner_api_json(handler, status, result)
+        return True
+
+    partner_api_json(handler, 404, {"success": False, "error": "ENDPOINT_NOT_FOUND"})
+    return True
+
+
+async def api_generate_key_command(update, context):
+    user = update.effective_user
+    if not user or not is_trader(user.id) or is_admin(user.id):
+        await update.effective_message.reply_text("⛔ خاصية API متاحة للتجار المعتمدين فقط.")
+        return
+    key = partner_api_create_key(user.id)
+    await update.effective_message.reply_text(
+        "🔐 تم إنشاء مفتاح API جديد.\n\n"
+        "هذا المفتاح يظهر مرة واحدة فقط؛ احتفظ به في إعدادات سيرفرك ولا ترسله لأي شخص.\n\n"
+        f"`{key}`\n\n"
+        "⚠️ إنشاء مفتاح جديد يعطّل المفتاح السابق.",
+        parse_mode="Markdown",
+    )
+
+
+async def api_revoke_key_command(update, context):
+    user = update.effective_user
+    if not user or not is_trader(user.id) or is_admin(user.id):
+        await update.effective_message.reply_text("⛔ خاصية API متاحة للتجار المعتمدين فقط.")
+        return
+    revoked = partner_api_revoke_key(user.id)
+    await update.effective_message.reply_text(
+        "✅ تم إيقاف مفتاح API." if revoked else "ℹ️ لا يوجد مفتاح API نشط لحسابك."
+    )
+
+
+async def api_help_command(update, context):
+    user = update.effective_user
+    if not user or not is_trader(user.id) or is_admin(user.id):
+        await update.effective_message.reply_text("⛔ خاصية API متاحة للتجار المعتمدين فقط.")
+        return
+    base = PUBLIC_BASE_URL or "https://YOUR-DOMAIN"
+    await update.effective_message.reply_text(
+        "🔌 SERADJ STORE — Partner API\n\n"
+        "إنشاء مفتاح: /apigen\n"
+        "إيقاف المفتاح: /apirevoke\n\n"
+        f"Base URL: {base}/api/v1\n\n"
+        "المصادقة: Authorization: Bearer YOUR_API_KEY\n\n"
+        "GET /balance — رصيد التاجر\n"
+        "GET /catalog?currency=DA — الألعاب والعروض والأسعار\n"
+        "GET /catalog?currency=USD — كتالوج الدولار\n"
+        "POST /orders — إنشاء طلب\n"
+        "GET /orders/ORDER_ID — حالة الطلب\n\n"
+        "مثال JSON لإنشاء طلب:\n"
+        '{"offer_id": 12, "player_id": "123456789", "currency": "DA", "idempotency_key": "your-unique-req-0001", "customer_reference": "ORDER-1001"}\n\n'
+        "يُخصم سعر التاجر من محفظته فور قبول الطلب. الطلبات تدخل إلى مجموعة معالجة SERADJ STORE."
+    )
+
+
 def start_qr_web_server():
     global QR_WEB_SERVER
     if QR_WEB_SERVER is not None:
@@ -805,6 +1217,8 @@ def start_qr_web_server():
 
         def do_POST(self):
             path = unquote(self.path.split('?', 1)[0])
+            if partner_api_handle(self, "POST", path):
+                return
             match = re.fullmatch(r'/qr-reveal/([A-Za-z0-9_-]{40,80})/([1-9][0-9]{0,2})', path)
             if not match:
                 self.send_error(404); return
@@ -834,6 +1248,8 @@ def start_qr_web_server():
 
         def do_GET(self):
             path = unquote(self.path.split('?', 1)[0])
+            if partner_api_handle(self, "GET", path):
+                return
             if path == '/':
                 body = '<!doctype html><html lang=\"ar\" dir=\"rtl\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>SERADJ STORE</title><body style=\"margin:0;background:#080704;color:#f5d45b;font: bold 22px Arial;text-align:center;padding:60px 15px\">SERADJ STORE<br><small style=\"color:white;font-size:14px\">Snapchat+ QR Cards Service</small></body></html>'.encode('utf-8')
                 self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body); return
@@ -874,6 +1290,9 @@ async def show_qr_card_admin(message):
 
 
 async def post_init(application):
+    global API_APPLICATION, API_EVENT_LOOP
+    API_APPLICATION = application
+    API_EVENT_LOOP = asyncio.get_running_loop()
     # Do not await Telethon connection here. PTB starts polling only after
     # post_init returns; a stalled user-session connect could leave the process
     # running while the bot never receives /start or other updates.
@@ -1752,6 +2171,7 @@ async def dispatch_order_to_group(context, order_id, user, draft, player_id, pay
     caption = (f"🆕 طلب جديد #{order_id}\n\n👤 الزبون: {user.full_name}\n🆔 Telegram ID: {user.id}\n"
                f"🎮 الخدمة: {draft.get('game_name','غير محددة')}\n📦 العرض: {draft.get('offer_name','غير محدد')}\n"
                f"📋 معلومات الشحن: {player_id or 'لا تتطلب'}\n"
+               + (f"🔖 مرجع التاجر: {draft.get('customer_reference')}\n" if draft.get("customer_reference") else "")
                + (f"🔢 الكمية: {int(draft.get('supplier_quantity', 1)):,}\n" if int(draft.get('supplier_quantity', 1)) > 1 else "")
                + f"📱 الجهاز: {draft.get('platform') or 'غير محدد'}\n"
                f"💰 السعر: {price} {draft.get('currency', 'DA')}\n" + f"🎁 النقاط المستخدمة: {points_used}\n💳 الدفع: {payment_method}\n📌 الحالة: قيد الانتظار")
@@ -5749,85 +6169,77 @@ async def photo_handler(update, context):
 # =========================
 
 async def show_my_orders(update, context):
+    """Show each customer order as a separate button; details open individually."""
     user_id = update.effective_user.id
     callback_query = update.callback_query
-    target_message = update.effective_message
-    if target_message is None and update.callback_query:
-        target_message = update.callback_query.message
-
+    target_message = update.effective_message or (callback_query.message if callback_query else None)
     with db() as conn:
         orders = conn.execute(
-            """
-            SELECT id, game_id, offer_id, player_id,
-                   payment_method, price, currency, status, created_at,
-                   shipping_receipt_file_id, shipping_receipt_file_ids, completion_message
-            FROM orders
-            WHERE user_id = ?
-            ORDER BY id DESC
-            LIMIT 10
-            """,
-            (user_id,),
+            "SELECT id, game_id, offer_id, status, created_at FROM orders "
+            "WHERE user_id=? ORDER BY id DESC LIMIT 10", (user_id,)
         ).fetchall()
-
-        games = {
-            row["id"]: row["name"]
-            for row in conn.execute("SELECT id, name FROM games").fetchall()
-        }
-
-        offers = {
-            row["id"]: row["name"]
-            for row in conn.execute("SELECT id, name FROM offers").fetchall()
-        }
+        games = {r["id"]: r["name"] for r in conn.execute("SELECT id,name FROM games").fetchall()}
+        offers = {r["id"]: r["name"] for r in conn.execute("SELECT id,name FROM offers").fetchall()}
 
     if not orders:
-        text = "📦 ما عندك حتى طلب حاليا."
+        body = "📦 ما عندك حتى طلب حاليا."
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="home:main")]])
-        if callback_query:
-            await edit_query_message(callback_query, text, reply_markup=markup)
-        else:
-            await target_message.reply_text(text, reply_markup=main_keyboard(user_id))
+    else:
+        rows = []
+        for order in orders:
+            game = games.get(order["game_id"], "طلب")
+            offer = offers.get(order["offer_id"], "")
+            label = f"🧾 #{order['id']} | {game} {('- ' + offer) if offer else ''} | {status_label(order['status'])}"
+            rows.append([InlineKeyboardButton(label[:64], callback_data=f"customer_order:{order['id']}")])
+        rows.append([InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="home:main")])
+        body = "📦 **طلباتك السابقة**\n\nاختر الطلب الذي تريد مشاهدة تفاصيله وإثبات الشحن الخاص به:"
+        markup = InlineKeyboardMarkup(rows)
+
+    if callback_query:
+        await edit_query_message(callback_query, body, reply_markup=markup)
+    else:
+        await target_message.reply_text(body, reply_markup=markup)
+
+
+async def show_customer_order_detail(query, context, order_id):
+    """Display one order and its saved shipping proof to its owner only."""
+    user_id = query.from_user.id
+    with db() as conn:
+        order = conn.execute(
+            """SELECT o.*, g.name AS game_name, f.name AS offer_name
+               FROM orders o LEFT JOIN games g ON g.id=o.game_id
+               LEFT JOIN offers f ON f.id=o.offer_id
+               WHERE o.id=? AND o.user_id=?""", (order_id, user_id)
+        ).fetchone()
+    if not order:
+        await query.answer("هذا الطلب غير موجود في حسابك.", show_alert=True)
         return
 
-    lines = ["📦 <b>آخر طلباتك:</b>\n"]
+    details = (
+        f"🧾 تفاصيل الطلب #{order['id']}\n\n"
+        f"🎮 اللعبة: {order['game_name'] or 'غير محدد'}\n"
+        f"📦 العرض: {order['offer_name'] or 'غير محدد'}\n"
+        f"🆔 المعرّف: {order['player_id'] or 'غير محدد'}\n"
+        f"💳 الدفع: {order['payment_method'] or 'غير محدد'}\n"
+        f"💰 السعر: {format_order_amount(order['price'], order['currency'])}\n"
+        f"📌 الحالة: {status_label(order['status'])}\n"
+        f"🕒 التاريخ: {order['created_at']}"
+    )
+    if order["completion_message"]:
+        details += f"\n\n📝 رسالة فريق الشحن:\n{order['completion_message']}"
 
-    for order in orders:
-        game_name = games.get(order["game_id"], "لعبة محذوفة")
-        offer_name = offers.get(order["offer_id"], "عرض محذوف")
+    try:
+        proof_ids = json.loads(order["shipping_receipt_file_ids"] or "[]")
+    except Exception:
+        proof_ids = []
+    if not proof_ids and order["shipping_receipt_file_id"]:
+        proof_ids = [order["shipping_receipt_file_id"]]
 
-        lines.append(
-            f"🧾 <b>الطلب #{order['id']}</b>\n"
-            f"🎮 اللعبة: {game_name}\n"
-            f"📦 العرض: {offer_name}\n"
-            f"🆔 المعرّف: {order['player_id'] or 'غير محدد'}\n"
-            f"💳 الدفع: {order['payment_method'] or 'غير محدد'}\n"
-            f"💰 السعر: {format_order_amount(order['price'], order['currency'])}\n"
-            f"📌 الحالة: {status_label(order['status'])}\n"
-            f"🕒 التاريخ: {order['created_at']}\n"
-            + (f"\n📝 <b>رسالة فريق الشحن:</b>\n{html.escape(str(order['completion_message']))}\n" if order["completion_message"] else "")
-        )
-
-    lines.append("\nاستعمل القائمة الرئيسية للرجوع إلى المتجر.")
-    if callback_query:
-        await edit_query_message(callback_query, 
-            "\n".join(lines), parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="home:main")]])
-        )
+    await query.message.reply_text(details)
+    if not proof_ids:
+        await query.message.reply_text("📎 لا يوجد إثبات شحن مرفق بهذا الطلب.")
     else:
-        await target_message.reply_text(
-            "\n".join(lines), parse_mode="HTML", reply_markup=main_keyboard(user_id)
-        )
-
-    # Show saved shipping proof attachments in the customer's private order history.
-    for order in orders:
-        try:
-            proof_ids = json.loads(order["shipping_receipt_file_ids"] or "[]")
-        except Exception:
-            proof_ids = []
-        if not proof_ids and order["shipping_receipt_file_id"]:
-            proof_ids = [order["shipping_receipt_file_id"]]
-        if not proof_ids:
-            continue
-        await target_message.reply_text(f"📎 إثبات الشحن للطلب #{order['id']}:")
+        await query.message.reply_text(f"📎 إثبات الشحن للطلب #{order_id}:")
         for proof in proof_ids[:10]:
             if isinstance(proof, dict):
                 kind, fid = proof.get("type", "photo"), proof.get("file_id", "")
@@ -5845,6 +6257,14 @@ async def show_my_orders(update, context):
                 await context.bot.send_video(chat_id=user_id, video=fid)
             else:
                 await context.bot.send_photo(chat_id=user_id, photo=fid)
+
+    await query.message.reply_text(
+        "اختر طلباً آخر أو ارجع للقائمة:",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📦 باقي طلباتي", callback_data="account_orders")],
+            [InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="home:main")],
+        ])
+    )
 
 
 async def show_points_shop(message, user_id):
@@ -9636,6 +10056,16 @@ async def callback_handler(update, context):
             f"✏️ أرسل الرسالة الجديدة للزبون عند اختيار لعبة {game['name']}.\n\n"
             "يمكنك كتابة الرسالة على عدة أسطر."
         )
+
+    # تفاصيل طلب الزبون (كل طلب يفتح منفرداً)
+    elif data.startswith("customer_order:"):
+        try:
+            customer_order_id = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            await query.answer("رقم الطلب غير صالح.", show_alert=True)
+            return
+        await show_customer_order_detail(query, context, customer_order_id)
+        await query.answer()
 
     # عرض تفاصيل الطلب
     elif data.startswith("order_view:"):
@@ -14158,6 +14588,7 @@ def main():
     init_db()
     init_toplex_tables()
     init_aitoolify_tables()
+    init_partner_api_tables()
 
     # إنشاء التطبيق
     # Give Telegram API requests more time and keep retrying during temporary
@@ -14190,6 +14621,9 @@ def main():
 
     # الأوامر
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("api", api_help_command))
+    app.add_handler(CommandHandler("apigen", api_generate_key_command))
+    app.add_handler(CommandHandler("apirevoke", api_revoke_key_command))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("myid", myid))
     app.add_handler(CommandHandler("id", myid))
