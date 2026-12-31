@@ -1554,8 +1554,8 @@ def init_aitoolify_tables():
             if name not in cols: conn.execute(f"ALTER TABLE aitoolify_products ADD COLUMN {name} {definition}")
         order_cols={r["name"] for r in conn.execute("PRAGMA table_info(aitoolify_supplier_orders)").fetchall()}
         if "quantity" not in order_cols: conn.execute("ALTER TABLE aitoolify_supplier_orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1")
-        # Internal supplier-origin marker must never be exposed as a storefront description.
-        conn.execute("UPDATE games SET description='' WHERE description='Imported from AIToolify'")
+        # Internal supplier-origin markers must never be exposed as storefront descriptions.
+        conn.execute("UPDATE games SET description='' WHERE description IN ('Imported from AIToolify', 'Imported from TopLexCard')")
 
 
 def aitoolify_group_key(name):
@@ -7338,7 +7338,7 @@ async def callback_handler(update, context):
                 if existing_game:
                     gid = int(existing_game)
                 else:
-                    cur = conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)", (local_name,"📱",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
+                    cur = conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)", (local_name,"📱",1,"","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
                     gid = cur.lastrowid
                 # TopLex apps fulfill every product through Player ID. The normal
                 # storefront requires an active recharge_method, so create/reuse one.
@@ -7394,7 +7394,7 @@ async def callback_handler(update, context):
             if r["pricing_type"] not in ("fixed", "quote"): await query.answer("نوع التسعير غير مدعوم.",show_alert=True); return
             if not int(r["available"] or 0): await query.answer("المنتج غير متاح لدى المورد حاليًا.",show_alert=True); return
             with db() as conn:
-                cur=conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(r["name"],"📱",1,"Imported from TopLexCard","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
+                cur=conn.execute("INSERT INTO games(name,emoji,active,description,player_prompt,recharge_method,platform_mode,category) VALUES(?,?,?,?,?,?,?,?)",(r["name"],"📱",1,"","🆔 أرسل Player ID الخاص بالخدمة.","id","none","app"))
                 gid=cur.lastrowid
                 method_cur=conn.execute("INSERT INTO recharge_methods(game_id,title,method_type,prompt,active) VALUES(?,?,?,?,1)",(gid,"Player ID","id","🆔 أرسل Player ID الخاص بالخدمة."))
                 method_id=method_cur.lastrowid
