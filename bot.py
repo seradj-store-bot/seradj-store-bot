@@ -803,19 +803,33 @@ def assistant_stats_text():
             ORDER BY completed_count DESC, assistant_name COLLATE NOCASE
         """, (reset_at,)).fetchall()
         total = sum(int(row["completed_count"] or 0) for row in rows)
+
+    assistant_count = len(rows)
     if not rows:
-        body = "مازال ما كاين حتى طلب مكتمل من طرف المساعدين منذ آخر تصفير."
+        body = "مازال ما تسجّل حتى طلب مكتمل في الفترة الحالية."
     else:
-        body = "\\n".join(
-            f"{index}. {row['assistant_name'] or 'مساعد'} — {int(row['completed_count'])} طلب"
-            for index, row in enumerate(rows, 1)
-        )
+        lines = []
+        for index, row in enumerate(rows, 1):
+            count = int(row["completed_count"] or 0)
+            percentage = (count / total * 100) if total else 0
+            name = row["assistant_name"] or "مساعد"
+            lines.append(
+                f"{index}) {name}\n"
+                f"   📦 الطلبات المكتملة: {count}\n"
+                f"   📊 نسبة المساهمة: {percentage:.1f}%"
+            )
+        body = "\n\n".join(lines)
+
     return (
-        "👨‍💻 إحصائيات المساعدين\\n\\n"
-        f"📦 مجموع الطلبات المكتملة: {total}\\n\\n"
-        f"{body}\\n\\n"
-        f"🕒 بداية الحساب الحالي: {reset_at or 'غير محددة'}\\n"
-        "🔒 هذه الإحصائيات تظهر لمالك المتجر فقط."
+        "👨‍💻 تقرير أداء المساعدين\n"
+        "━━━━━━━━━━━━━━\n"
+        f"📦 مجموع الطلبات المكتملة: {total}\n"
+        f"👥 عدد المساعدين النشطين: {assistant_count}\n\n"
+        "🏆 تفاصيل أداء كل مساعد:\n"
+        f"{body}\n\n"
+        f"🗓️ بداية الفترة: {reset_at or 'غير محددة'}\n"
+        "ℹ️ النسبة محسوبة من مجموع الطلبات المكتملة في الفترة الحالية.\n"
+        "🔒 الإحصائيات خاصة بمالك المتجر."
     )
 
 
